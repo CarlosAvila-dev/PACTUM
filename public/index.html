@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="es" dir="ltr" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#080612">
+  <title>PACTUM — Programmable Escrow &amp; Conditional Settlement Engine</title>
+  <meta name="description" content="Motor de custodia programable CoDi, auditoría multimodal con Gemini Vision y libro mayor inmutable encadenado por SHA-256.">
+  <link rel="icon" type="image/png" href="assets/pactum-mark.png">
+  <link rel="apple-touch-icon" href="assets/pactum-mark.png">
+
+  <!-- Tipografía de 3 voces: Space Grotesk, Plus Jakarta Sans, JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+
+  <!-- Tailwind CSS via CDN + Sistema Visual PACTUM -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="styles.css">
+
+  <!-- Generador QR en cliente (CoDi, Handoff móvil y Pase HMAC rotativo 30s) -->
+  <script src="https://cdn.jsdelivr.net/npm/qrcode/build/qrcode.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body class="pactum-body">
+  <!-- Filtro SVG para Whip-Pan Horizontal (180ms motion blur direccional) -->
+  <svg id="pactum-svg-defs" class="svg-defs" aria-hidden="true" width="0" height="0" focusable="false">
+    <defs>
+      <filter id="pactum-whip-pan" x="-20%" y="-10%" width="140%" height="120%" color-interpolation-filters="sRGB">
+        <feGaussianBlur id="whip-pan-blur" in="SourceGraphic" stdDeviation="14 0" />
+      </filter>
+    </defs>
+  </svg>
+
+  <!-- Atmósfera Espectro Violeta Puro -->
+  <div class="ambient-canvas" aria-hidden="true">
+    <div class="ambient-orb ambient-orb--primary"></div>
+    <div class="ambient-orb ambient-orb--secondary"></div>
+    <div class="ambient-orb ambient-orb--orchid"></div>
+    <div class="ambient-grid"></div>
+  </div>
+
+  <!-- TOPBAR LIMPIA: Únicamente Logo + Stepper de 4 Nodos + Badge SSE LIVE -->
+  <header class="topbar" role="banner">
+    <div class="topbar-inner">
+      <a href="./" id="topbar-brand" class="brand-anchor" aria-label="PACTUM Inicio">
+        <span class="brand-lockup-desktop">
+          <img src="assets/pactum-horizontal.png" alt="PACTUM" class="brand-logo-horizontal">
+        </span>
+        <span class="brand-lockup-mobile">
+          <img src="assets/pactum-mark.png" alt="PACTUM" class="brand-logo-mark">
+        </span>
+      </a>
+
+      <ol id="deal-stepper" class="stepper" aria-label="Progreso del pacto en custodia">
+        <li class="stepper-node is-active" data-step="1">
+          <span class="stepper-dot"><span class="stepper-index">01</span></span>
+          <span class="stepper-label">Pacto IA</span>
+        </li>
+        <li class="stepper-rail" aria-hidden="true"><span class="stepper-rail-fill" data-rail="1"></span></li>
+        <li class="stepper-node" data-step="2">
+          <span class="stepper-dot"><span class="stepper-index">02</span></span>
+          <span class="stepper-label">Custodia CoDi</span>
+        </li>
+        <li class="stepper-rail" aria-hidden="true"><span class="stepper-rail-fill" data-rail="2"></span></li>
+        <li class="stepper-node" data-step="3">
+          <span class="stepper-dot"><span class="stepper-index">03</span></span>
+          <span class="stepper-label">Visión IA</span>
+        </li>
+        <li class="stepper-rail" aria-hidden="true"><span class="stepper-rail-fill" data-rail="3"></span></li>
+        <li class="stepper-node" data-step="4">
+          <span class="stepper-dot"><span class="stepper-index">04</span></span>
+          <span class="stepper-label">Liquidación</span>
+        </li>
+      </ol>
+
+      <div id="sse-badge" class="sse-badge" role="status" aria-live="polite" data-status="connecting">
+        <span class="sse-dot" aria-hidden="true"></span>
+        <span id="sse-badge-text" class="sse-text">SSE LIVE</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- WORKSPACE ESPACIAL UNIFICADO -->
+  <main id="workspace-root" class="workspace-main">
+    <!-- Barra de Contexto Operativo (Selector de Tratos Seed/Activos + Handoff Deep-Link) -->
+    <section id="deal-context-bar" class="context-bar glass-surface" aria-label="Contexto del trato activo">
+      <div class="context-bar-lead">
+        <span class="overline">Trato activo</span>
+        <div class="deal-picker-wrap">
+          <select id="deal-selector" class="deal-selector" aria-label="Seleccionar trato activo o histórico">
+            <option value="__new__">+ Nuevo pacto programable</option>
+          </select>
+        </div>
+        <button type="button" id="btn-new-deal" class="btn-ghost btn-compact" title="Iniciar un nuevo pacto">
+          + Nuevo
+        </button>
+      </div>
+
+      <div class="context-bar-trail">
+        <div id="active-deal-meta" class="deal-meta-cluster" hidden>
+          <button type="button" id="btn-copy-deal-id" class="hash-chip" title="Copiar identificador del trato">
+            <span class="hash-chip-prefix">ID</span>
+            <span id="active-deal-id-text" class="mono-num">—</span>
+          </button>
+          <span id="active-deal-state-pill" class="state-pill" data-state="DRAFT">BORRADOR</span>
+          <button type="button" id="btn-open-handoff" class="btn-secondary btn-compact desktop-only-btn" title="Abrir código QR de Handoff móvil para el Receptor">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+              <path d="M14 14h3v3h-3zM18 18h3v3h-3zM18 14h3M14 18v3"></path>
+            </svg>
+            <span>Handoff Móvil</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Banner contextual cuando se ingresa vía Deep-Link /?deal=<id>&view=provider -->
+    <div id="handoff-banner" class="handoff-banner glass-surface" role="region" aria-label="Sesión Handoff móvil activa" hidden>
+      <div class="handoff-banner-content">
+        <span class="verified-dot" aria-hidden="true"></span>
+        <div class="handoff-banner-copy">
+          <span class="overline">Handoff móvil sincronizado</span>
+          <p id="handoff-banner-text">Conectado en tiempo real al trato como Receptor / Proveedor.</p>
+        </div>
+      </div>
+      <button type="button" id="btn-handoff-show-split" class="btn-ghost btn-compact">Ver Split [1]</button>
+    </div>
+
+    <!-- ESCENARIO 3D CON PERSPECTIVA 1200PX (Camera Dolly + Whip-Pan) -->
+    <div id="camera-stage" class="camera-stage" data-view-mode="split">
+      <div id="split-grid" class="split-grid">
+
+        <!-- ===============================================================
+             ROL 1: EMISOR / ORDENANTE (Estructuración Gemini + Cobro CoDi)
+             =============================================================== -->
+        <section id="panel-emitter" class="role-card glass-panel" data-role="emitter" aria-labelledby="heading-emitter">
+          <header class="role-card-header">
+            <div class="role-card-title-group">
+              <div class="role-badge-row">
+                <span class="overline">Rol 01 · Ordenante Escrow</span>
+                <span id="emitter-role-indicator" class="role-focus-tag">Emisor</span>
+              </div>
+              <h1 id="heading-emitter" class="role-heading">Emisor del Pacto</h1>
+            </div>
+            <div class="amount-readout" aria-label="Monto en custodia">
+              <span class="overline">Monto pactado</span>
+              <div id="emitter-amount" class="amount-figure mono-num">$0.00 <span class="currency-code">MXN</span></div>
+            </div>
+          </header>
+
+          <!-- Sub-etapa E1: Redacción en Lenguaje Natural para Agente 1 (parseContract) -->
+          <div id="emitter-stage-compose" class="stage-block">
+            <form id="form-create-deal" class="compose-form" novalidate>
+              <div class="field-group">
+                <label for="contract-prompt" class="field-label">
+                  Instrucción del acuerdo condicional
+                  <span class="overline field-hint">Gemini 3.5 Flashlight</span>
+                </label>
+                <textarea
+                  id="contract-prompt"
+                  name="prompt"
+                  rows="3"
+                  class="input-control textarea-control"
+                  placeholder="Ej. Pagar $1.00 MXN por entrega de paquete sellado sobre escritorio, mostrando caja íntegra y etiqueta legible."
+                  required
+                ></textarea>
+              </div>
+
+              <div class="preset-row" aria-label="Plantillas rápidas de demostración">
+                <span class="overline">Presets:</span>
+                <button type="button" class="preset-chip" data-preset="Liberar $1.00 MXN al entregar paquete electrónico con sello de seguridad intacto sobre mesa.">
+                  Paquete $1.00
+                </button>
+                <button type="button" class="preset-chip" data-preset="Liquidar $2.00 MXN por instalación de router fibra óptica con LEDs encendidos en verde.">
+                  Instalación $2.00
+                </button>
+                <button type="button" class="preset-chip" data-preset="Pagar $1.50 MXN al confirmar entrega de documentación firmada y engargolada en recepción.">
+                  Documentos $1.50
+                </button>
+              </div>
+
+              <div class="compose-grid-row">
+                <div class="field-group">
+                  <label for="codi-phone" class="field-label">
+                    Celular CoDi Push <span class="label-muted">(opcional, 10 dígitos)</span>
+                  </label>
+                  <input
+                    id="codi-phone"
+                    name="phone"
+                    type="tel"
+                    inputmode="numeric"
+                    maxlength="10"
+                    pattern="[0-9]{10}"
+                    autocomplete="tel-national"
+                    class="input-control mono-num"
+                    placeholder="5512345678 — vacío genera QR CoDi"
+                  >
+                </div>
+              </div>
+
+              <div class="action-bar">
+                <button type="submit" id="btn-create-deal" class="btn-primary btn-full">
+                  <span class="btn-label" id="btn-create-deal-label">Estructurar Pacto &amp; Generar CoDi</span>
+                  <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path d="M5 12h14M13 5l7 7-7 7"></path>
+                  </svg>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Sub-etapa E2: Resumen Estructurado del Contrato Inteligente -->
+          <div id="emitter-stage-contract" class="stage-block" hidden>
+            <div class="contract-summary-card">
+              <div class="contract-summary-top">
+                <div class="min-w-0">
+                  <span class="overline">Contrato estructurado por IA</span>
+                  <h2 id="deal-title" class="section-heading">—</h2>
+                </div>
+                <div class="challenge-mini-box">
+                  <span class="overline">Código reto</span>
+                  <button type="button" id="btn-copy-challenge-emitter" class="challenge-pill mono-num" title="Copiar código reto">
+                    <span id="emitter-challenge-code">PT-00</span>
+                  </button>
+                </div>
+              </div>
+
+              <p id="deal-raw-prompt" class="raw-prompt-quote">—</p>
+
+              <div class="criteria-section">
+                <span class="overline">Criterios verificables de liberación</span>
+                <ul id="deal-criteria-list" class="criteria-list"></ul>
+              </div>
+
+              <div id="draft-codi-actions" class="action-bar" hidden>
+                <button type="button" id="btn-generate-codi" class="btn-primary btn-full">
+                  <span>Emitir Mensaje de Cobro CoDi (pey.mx)</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-etapa E3: Fondeo CoDi Activo (AWAITING_CODI) -->
+          <div id="emitter-stage-codi" class="stage-block" hidden>
+            <div class="codi-box">
+              <div class="codi-qr-column">
+                <div class="qr-frame" id="codi-qr-container">
+                  <canvas id="codi-qr-canvas" width="188" height="188" aria-label="Código QR de cobro CoDi"></canvas>
+                  <img id="codi-qr-img" class="qr-fallback-img" alt="Código QR de cobro CoDi" hidden>
+                </div>
+                <span class="overline qr-caption">Escanea desde tu app bancaria CoDi</span>
+              </div>
+
+              <div class="codi-info-column">
+                <div class="status-callout">
+                  <span class="pulse-violet" aria-hidden="true"></span>
+                  <span class="overline">Esperando liquidación CoDi (api.pey.mx)</span>
+                </div>
+                <p class="body-copy">
+                  Al confirmarse el webhook firmado (<span class="mono-inline">Standard Webhooks · timingSafeEqual</span>), los fondos quedan bloqueados en <span class="mono-inline">CUSTODIA_ESCROW</span> con ventana TTL de 180&nbsp;segundos.
+                </p>
+                <div class="kv-row">
+                  <span class="overline">Referencia cargo</span>
+                  <span id="codi-charge-id" class="mono-num kv-value">—</span>
+                </div>
+                <div class="codi-actions-row">
+                  <button type="button" id="btn-copy-codi-payload" class="btn-secondary btn-compact">
+                    Copiar Payload QR
+                  </button>
+                  <button type="button" id="btn-simulate-codi" class="btn-ghost btn-compact" title="Disparar simulación de webhook CoDi si el entorno demo lo permite">
+                    Simular Webhook CoDi
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-etapa E4: Custodia Bloqueada / Auditoría / Liquidación Final (con Iris Mask Reveal) -->
+          <div id="emitter-stage-locked" class="stage-block iris-target" hidden>
+            <div id="emitter-custody-card" class="custody-status-card">
+              <div class="custody-header-row">
+                <div class="custody-status-lead">
+                  <span id="emitter-lock-icon" class="status-orb status-orb--verified" aria-hidden="true"></span>
+                  <div>
+                    <span id="emitter-lock-overline" class="overline">Fondos asegurados en Escrow</span>
+                    <h3 id="emitter-lock-headline" class="card-subheading">Bóveda CoDi bloqueada</h3>
+                  </div>
+                </div>
+                <div id="emitter-ttl-box" class="ttl-readout">
+                  <span class="overline">Expiración TTL</span>
+                  <span id="emitter-ttl-clock" class="ttl-clock mono-num">03:00</span>
+                </div>
+              </div>
+
+              <div id="emitter-ttl-bar-wrap" class="ttl-progress-track" aria-hidden="true">
+                <div id="emitter-ttl-bar" class="ttl-progress-fill"></div>
+              </div>
+
+              <p id="emitter-lock-description" class="body-copy">
+                El Receptor debe capturar evidencia física mostrando el código reto antes de que expire el reloj regresivo.
+              </p>
+
+              <div id="emitter-audit-summary" class="audit-mini-banner" hidden>
+                <div class="audit-mini-top">
+                  <span id="emitter-audit-badge" class="state-pill">VERIFICADO</span>
+                  <span id="emitter-audit-confidence" class="mono-num overline">CONFIANZA 0%</span>
+                </div>
+                <p id="emitter-audit-reasoning" class="body-copy-sm">—</p>
+              </div>
+
+              <div class="custody-footer-actions">
+                <button type="button" id="btn-focus-provider" class="btn-secondary btn-compact">
+                  Ir al Panel Receptor [3]
+                </button>
+                <button type="button" id="btn-view-certificate" class="btn-primary btn-compact" hidden>
+                  Abrir Acta Foliada Oficial
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===============================================================
+             ROL 2: RECEPTOR / PROVEEDOR (Handoff, Cámara, Visión IA, Pase 30s)
+             =============================================================== -->
+        <section id="panel-provider" class="role-card glass-panel" data-role="provider" aria-labelledby="heading-provider">
+          <header class="role-card-header">
+            <div class="role-card-title-group">
+              <div class="role-badge-row">
+                <span class="overline">Rol 02 · Cumplimiento &amp; Cobro</span>
+                <span class="role-focus-tag">Receptor</span>
+              </div>
+              <h2 id="heading-provider" class="role-heading">Receptor / Proveedor</h2>
+            </div>
+            <div class="provider-header-meta">
+              <span class="overline">Ventana Escrow</span>
+              <div id="provider-ttl-clock" class="ttl-clock mono-num">—:—</div>
+            </div>
+          </header>
+
+          <!-- Sub-etapa P0: En Espera de Fondeo CoDi + Handoff Móvil Anticipado -->
+          <div id="provider-stage-waiting" class="stage-block">
+            <div class="standby-vault">
+              <div class="standby-icon-ring" aria-hidden="true">
+                <svg class="icon-svg-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+                  <rect x="4" y="11" width="16" height="10" rx="2"></rect>
+                  <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+                </svg>
+              </div>
+              <span id="provider-waiting-overline" class="overline">Esperando bloqueo de fondos</span>
+              <h3 id="provider-waiting-title" class="section-heading">Cámara de auditoría en espera</h3>
+              <p id="provider-waiting-copy" class="body-copy">
+                Una vez que el Emisor liquide el cobro CoDi, se revelará el código reto anti-spoofing y se habilitará la captura fotográfica con compresión en cliente.
+              </p>
+
+              <!-- Handoff QR en escritorio cuando ya existe ID del trato -->
+              <div id="provider-waiting-handoff" class="inline-handoff-card" hidden>
+                <div class="qr-frame qr-frame--sm">
+                  <canvas id="waiting-handoff-qr" width="124" height="124" aria-label="QR de Handoff móvil"></canvas>
+                </div>
+                <div class="inline-handoff-copy">
+                  <span class="overline">Continuar en smartphone</span>
+                  <p class="body-copy-sm">
+                    Escanea para abrir <span class="mono-inline">/?deal=&lt;id&gt;&amp;view=provider</span> directo con cámara trasera.
+                  </p>
+                  <button type="button" id="btn-copy-handoff-waiting" class="btn-secondary btn-compact">
+                    Copiar enlace móvil
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-etapa P1: Captura Dual + Compresión Canvas + Escáner Láser Gemini -->
+          <div id="provider-stage-capture" class="stage-block iris-target" hidden>
+            <!-- Tarjeta Código Reto Anti-Spoofing -->
+            <div class="challenge-hero-card">
+              <div class="challenge-hero-copy">
+                <span class="overline">Prueba física anti-spoofing obligatoria</span>
+                <p class="body-copy-sm">
+                  Escribe este código en papel o etiqueta junto al entregable. Gemini Vision verificará su presencia física y los criterios del pacto:
+                </p>
+              </div>
+              <div class="challenge-hero-code-wrap">
+                <span id="provider-challenge-code" class="challenge-hero-code mono-num">PT-00</span>
+              </div>
+            </div>
+
+            <!-- Checklist compacta para el proveedor -->
+            <ul id="provider-criteria-list" class="criteria-pills" aria-label="Criterios a evidenciar"></ul>
+
+            <!-- Handoff rápido en escritorio durante captura -->
+            <div id="capture-handoff-strip" class="handoff-strip desktop-only-flex">
+              <div class="handoff-strip-info">
+                <span class="overline">¿Capturar desde tu teléfono?</span>
+                <span class="body-copy-sm">Sincroniza la cámara trasera vía QR Handoff</span>
+              </div>
+              <button type="button" id="btn-capture-handoff-modal" class="btn-secondary btn-compact">
+                Mostrar QR Móvil
+              </button>
+            </div>
+
+            <!-- Controles de Captura Dual (Cámara Trasera Móvil / Webcam WebRTC / Archivo) -->
+            <div class="capture-controls-grid">
+              <label for="evidence-camera-input" class="btn-primary btn-capture-label">
+                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                  <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+                  <circle cx="12" cy="13" r="4"></circle>
+                </svg>
+                <span>Cámara / Captura</span>
+                <input id="evidence-camera-input" type="file" accept="image/*" capture="environment" class="sr-only-input">
+              </label>
+
+              <button type="button" id="btn-toggle-webcam" class="btn-secondary desktop-only-flex">
+                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                  <polygon points="23 7 16 12 23 17 23 7"></polygon>
+                  <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
+                </svg>
+                <span id="btn-toggle-webcam-text">Webcam en Vivo</span>
+              </button>
+
+              <label for="evidence-file-input" class="btn-ghost btn-capture-label">
+                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+                <span>Subir Imagen</span>
+                <input id="evidence-file-input" type="file" accept="image/*" class="sr-only-input">
+              </label>
+            </div>
+
+            <!-- Visor WebRTC en escritorio -->
+            <div id="webcam-stage" class="webcam-stage" hidden>
+              <video id="webcam-video" class="webcam-video" autoplay playsinline muted></video>
+              <div class="webcam-overlay-bar">
+                <button type="button" id="btn-snap-webcam" class="btn-primary btn-compact">
+                  Capturar Fotograma
+                </button>
+                <button type="button" id="btn-close-webcam" class="btn-ghost btn-compact">
+                  Cancelar
+                </button>
+              </div>
+            </div>
+
+            <!-- Visor de Evidencia Comprimida (<canvas> <=1024px JPEG 0.75) + Escáner Láser Violeta-Lavanda -->
+            <div id="evidence-preview-stage" class="evidence-stage" hidden>
+              <div class="evidence-frame">
+                <img id="evidence-preview-img" class="evidence-img" alt="Vista previa de evidencia comprimida para auditoría">
+
+                <!-- Escáner Láser Violeta-Lavanda activo mientras audita Gemini -->
+                <div id="laser-scanner-overlay" class="laser-overlay" hidden aria-live="polite">
+                  <div class="laser-reticle laser-reticle--tl"></div>
+                  <div class="laser-reticle laser-reticle--tr"></div>
+                  <div class="laser-reticle laser-reticle--bl"></div>
+                  <div class="laser-reticle laser-reticle--br"></div>
+                  <div class="laser-beam-track">
+                    <div class="laser-beam-line"></div>
+                    <div class="laser-beam-wake"></div>
+                  </div>
+                  <div class="laser-telemetry">
+                    <span class="pulse-violet" aria-hidden="true"></span>
+                    <span id="laser-telemetry-text" class="overline">Auditando evidencia &amp; código reto · Gemini Vision…</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="evidence-meta-bar">
+                <span id="compression-meta" class="overline mono-num">JPEG 0.75 · ≤1024PX</span>
+                <button type="button" id="btn-clear-evidence" class="btn-ghost btn-compact">
+                  Cambiar foto
+                </button>
+              </div>
+
+              <button type="button" id="btn-submit-evidence" class="btn-primary btn-full">
+                <span id="btn-submit-evidence-text">Auditar Evidencia &amp; Liberar Fondos</span>
+              </button>
+            </div>
+
+            <!-- Alerta en caso de REJECTED previo (permite ver motivo o reintentar si está en ventana) -->
+            <div id="provider-rejection-alert" class="alert-card" role="alert" hidden>
+              <div class="alert-card-header">
+                <span class="overline alert-overline">Dictamen rechazado por Visión IA</span>
+                <span id="rejected-confidence" class="mono-num overline">0%</span>
+              </div>
+              <p id="rejected-reasoning" class="body-copy-sm">—</p>
+            </div>
+          </div>
+
+          <!-- Sub-etapa P2: Pase de Liberación Dual (Código Numérico + QR HMAC Rotativo 30s + Anillo SVG) -->
+          <div id="provider-stage-released" class="stage-block" hidden>
+            <div class="release-pass-card">
+              <div class="release-pass-header">
+                <div>
+                  <span class="overline verified-overline">Liquidación condicional verificada</span>
+                  <h3 class="section-heading">Pase de Liberación Dual</h3>
+                </div>
+                <span class="state-pill" data-state="VERIFIED_RELEASED">LIBERADO</span>
+              </div>
+
+              <div class="release-pass-grid">
+                <!-- QR HMAC Rotativo rodeado de Anillo SVG de 30s -->
+                <div class="hmac-ring-container">
+                  <div class="hmac-ring-stage">
+                    <svg class="hmac-ring-svg" viewBox="0 0 216 216" aria-hidden="true">
+                      <circle class="hmac-ring-track" cx="108" cy="108" r="100"></circle>
+                      <circle id="hmac-ring-progress" class="hmac-ring-progress" cx="108" cy="108" r="100"></circle>
+                    </svg>
+                    <div class="qr-frame qr-frame--hmac">
+                      <canvas id="release-qr-canvas" width="148" height="148" aria-label="QR HMAC-SHA256 rotativo de liberación"></canvas>
+                    </div>
+                  </div>
+                  <div class="hmac-countdown-pill">
+                    <span class="overline">Rotación HMAC</span>
+                    <span id="hmac-countdown-text" class="mono-num hmac-seconds">30s</span>
+                  </div>
+                </div>
+
+                <!-- Código Numérico + Token HMAC Truncado + Verificación -->
+                <div class="release-credentials">
+                  <div class="credential-box">
+                    <span class="overline">Código numérico de entrega</span>
+                    <div id="release-numeric-code" class="amount-figure mono-num">000 000</div>
+                  </div>
+
+                  <div class="credential-box">
+                    <span class="overline">Firma HMAC-SHA256 (ventana T / T-1)</span>
+                    <div class="hash-row">
+                      <code id="release-hmac-short" class="hash-code mono-num" title="Token HMAC completo">0x0000...0000</code>
+                      <button type="button" id="btn-copy-hmac" class="btn-icon-copy" title="Copiar token HMAC completo" aria-label="Copiar token HMAC completo">
+                        Copiar
+                      </button>
+                    </div>
+                  </div>
+
+                  <div id="provider-audit-verdict" class="verdict-box">
+                    <div class="verdict-meta-row">
+                      <span class="overline verified-overline">Gemini Vision · Reto detectado</span>
+                      <span id="provider-audit-confidence" class="mono-num overline">100%</span>
+                    </div>
+                    <p id="provider-audit-reasoning" class="body-copy-sm">—</p>
+                  </div>
+
+                  <div class="release-actions-row">
+                    <button type="button" id="btn-open-acta-provider" class="btn-primary btn-compact">
+                      Acta Foliada
+                    </button>
+                    <button type="button" id="btn-verify-burn-token" class="btn-secondary btn-compact" title="Validar y quemar el token HMAC actual contra cryptoGuard">
+                      Quemar / Validar Pase
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-etapa P3: Estado Expirado (TTL 180s agotado) -->
+          <div id="provider-stage-expired" class="stage-block" hidden>
+            <div class="alert-card">
+              <span class="overline alert-overline">TTL 180s Expirado</span>
+              <h3 class="card-subheading">Ventana de custodia cerrada</h3>
+              <p class="body-copy-sm">
+                El plazo de 180 segundos concluyó sin evidencia verificada. Inicia un nuevo pacto para generar otra orden de custodia.
+              </p>
+            </div>
+          </div>
+        </section>
+
+      </div>
+    </div>
+
+    <!-- TIRA COMPACTA DEL LEDGER SHA-256 (Origen de la transición FLIP Morphing a pantalla completa) -->
+    <aside id="ledger-strip" class="ledger-strip glass-panel" aria-label="Resumen en vivo de la Bóveda Ledger SHA-256">
+      <div class="ledger-strip-lead">
+        <span id="strip-integrity-pill" class="integrity-pill" data-valid="true">
+          <span class="integrity-dot" aria-hidden="true"></span>
+          <span id="strip-integrity-text">CADENA ÍNTEGRA · SHA-256</span>
+        </span>
+        <div class="strip-event-summary">
+          <span id="strip-block-count" class="overline mono-num">0 BLOQUES</span>
+          <span id="strip-latest-posting" class="strip-posting-text">Libro mayor de doble partida listo</span>
+        </div>
+      </div>
+
+      <div class="ledger-strip-trail">
+        <div class="hash-row">
+          <span class="overline">Último hash</span>
+          <code id="strip-latest-hash" class="hash-code mono-num" title="Hash SHA-256 de la punta del Ledger">0x0000...0000</code>
+          <button type="button" id="btn-copy-strip-hash" class="btn-icon-copy" aria-label="Copiar último hash SHA-256">
+            Copiar
+          </button>
+        </div>
+        <button type="button" id="btn-expand-ledger" class="btn-secondary btn-compact">
+          <span>Bóveda Ledger [4]</span>
+        </button>
+      </div>
+    </aside>
+  </main>
+
+  <!-- =====================================================================
+       VISTA 4 / FLIP FULLSCREEN: BÓVEDA LEDGER SHA-256 + TAMPER TEST
+       ===================================================================== -->
+  <section id="ledger-vault" class="ledger-vault-overlay" aria-labelledby="ledger-vault-title" hidden>
+    <div id="ledger-vault-card" class="ledger-vault-card glass-panel">
+      <header class="vault-header">
+        <div class="vault-title-block">
+          <span class="overline">Libro mayor inmutable · Doble partida en centavos</span>
+          <div class="vault-heading-row">
+            <h2 id="ledger-vault-title" class="vault-heading">Bóveda Ledger SHA-256</h2>
+            <span id="vault-integrity-badge" class="integrity-pill" data-valid="true">
+              <span class="integrity-dot" aria-hidden="true"></span>
+              <span id="vault-integrity-text">CADENA VERIFICADA</span>
+            </span>
+          </div>
+        </div>
+
+        <div class="vault-controls-row">
+          <button type="button" id="btn-tamper-test" class="btn-danger btn-compact">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+              <line x1="12" y1="9" x2="12" y2="13"></line>
+              <line x1="12" y1="17" x2="12.01" y2="17"></line>
+            </svg>
+            <span>Tamper Test</span>
+          </button>
+          <button type="button" id="btn-restore-ledger" class="btn-secondary btn-compact">
+            <span>Restaurar Ledger</span>
+          </button>
+          <button type="button" id="btn-close-ledger" class="btn-ghost btn-compact">
+            <span>Cerrar Bóveda [1]</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Banner de Alerta Criptográfica cuando Tamper Test corrompe un bloque -->
+      <div id="vault-tamper-banner" class="tamper-alert-banner" role="alert" hidden>
+        <div class="tamper-alert-copy">
+          <span class="overline alert-overline">Violación de integridad criptográfica detectada</span>
+          <p id="vault-tamper-detail" class="body-copy-sm">
+            El recalculo SHA-256 no coincide con el hash registrado en la cadena. Liquidaciones bloqueadas hasta restaurar estado canónico.
+          </p>
+        </div>
+        <button type="button" id="btn-restore-banner" class="btn-secondary btn-compact">
+          Restaurar Ahora
+        </button>
+      </div>
+
+      <!-- Métricas Contables de Doble Partida (Aritmética Entera en Centavos) -->
+      <div class="vault-metrics-grid">
+        <div class="metric-tile">
+          <span class="overline">Asientos encadenados</span>
+          <div id="metric-total-blocks" class="metric-value mono-num">0</div>
+        </div>
+        <div class="metric-tile">
+          <span class="overline">Saldo en CUSTODIA_ESCROW</span>
+          <div id="metric-escrow-balance" class="metric-value mono-num">$0.00 MXN</div>
+        </div>
+        <div class="metric-tile">
+          <span class="overline">Liberado PROVEEDOR_LIBERADO</span>
+          <div id="metric-released-total" class="metric-value mono-num">$0.00 MXN</div>
+        </div>
+        <div class="metric-tile">
+          <span class="overline">Invariante ∑Débito − ∑Crédito</span>
+          <div id="metric-zero-sum" class="metric-value mono-num">0 ¢</div>
+        </div>
+      </div>
+
+      <!-- Cadena de Bloques Append-Only -->
+      <div id="ledger-entries-container" class="vault-entries-scroll" role="region" aria-label="Asientos encadenados por SHA-256" tabindex="0">
+        <div id="ledger-entries-list" class="ledger-chain-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =====================================================================
+       MODAL 1: ACTA FOLIADA DE LIQUIDACIÓN (con pactum-stacked.png)
+       ===================================================================== -->
+  <div id="acta-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="acta-modal-title" hidden>
+    <div class="modal-card acta-card glass-panel">
+      <img src="assets/pactum-mark.png" alt="" class="acta-watermark" aria-hidden="true">
+
+      <div class="modal-top-bar">
+        <span class="overline verified-overline">Certificado criptográfico de liquidación</span>
+        <button type="button" id="btn-close-acta" class="btn-ghost btn-compact" aria-label="Cerrar Acta Foliada">
+          Cerrar ✕
+        </button>
+      </div>
+
+      <div class="acta-brand-header">
+        <div class="stacked-logo-frame">
+          <img src="assets/pactum-stacked.png" alt="PACTUM" class="brand-logo-stacked">
+        </div>
+        <h2 id="acta-modal-title" class="acta-heading">Acta Foliada de Liquidación Condicional</h2>
+        <p id="acta-folio-number" class="overline mono-num">FOLIO · —</p>
+      </div>
+
+      <div class="acta-amount-hero">
+        <span class="overline">Importe liquidado sin contracargo</span>
+        <div id="acta-amount" class="amount-figure mono-num">$0.00 MXN</div>
+        <span class="state-pill" data-state="VERIFIED_RELEASED">VERIFIED_RELEASED · LIQUIDADO</span>
+      </div>
+
+      <dl class="acta-details-grid">
+        <div class="acta-detail-item">
+          <dt class="overline">Concepto del pacto</dt>
+          <dd id="acta-deal-title" class="acta-dd">—</dd>
+        </div>
+        <div class="acta-detail-item">
+          <dt class="overline">Timestamp UTC</dt>
+          <dd id="acta-timestamp" class="acta-dd mono-num">—</dd>
+        </div>
+        <div class="acta-detail-item">
+          <dt class="overline">Código reto verificado</dt>
+          <dd id="acta-challenge" class="acta-dd mono-num">—</dd>
+        </div>
+        <div class="acta-detail-item">
+          <dt class="overline">Confianza Visión IA</dt>
+          <dd id="acta-confidence" class="acta-dd mono-num">—</dd>
+        </div>
+      </dl>
+
+      <div class="acta-certificate-box">
+        <span class="overline">Dictamen pericial · Gemini 3.5 Flashlight</span>
+        <p id="acta-certificate-text" class="body-copy-sm">—</p>
+      </div>
+
+      <div class="acta-hash-box">
+        <span class="overline">Sello en Libro Mayor SHA-256</span>
+        <div class="hash-row">
+          <code id="acta-ledger-hash" class="hash-code mono-num">0x0000...0000</code>
+          <button type="button" id="btn-copy-acta-hash" class="btn-icon-copy">Copiar Hash</button>
+        </div>
+      </div>
+
+      <div class="modal-actions-bar">
+        <button type="button" id="btn-print-acta" class="btn-primary btn-compact">Imprimir / Guardar PDF</button>
+        <button type="button" id="btn-copy-acta-summary" class="btn-secondary btn-compact">Copiar Resumen</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =====================================================================
+       MODAL 2: HANDOFF QR MÓVIL EN ESCRITORIO (con pactum-stacked.png)
+       ===================================================================== -->
+  <div id="handoff-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="handoff-modal-title" hidden>
+    <div class="modal-card handoff-modal-card glass-panel">
+      <div class="modal-top-bar">
+        <span class="overline">Continuidad multi-dispositivo SSE</span>
+        <button type="button" id="btn-close-handoff" class="btn-ghost btn-compact" aria-label="Cerrar Handoff Móvil">
+          Cerrar ✕
+        </button>
+      </div>
+
+      <div class="acta-brand-header">
+        <div class="stacked-logo-frame stacked-logo-frame--sm">
+          <img src="assets/pactum-stacked.png" alt="PACTUM" class="brand-logo-stacked">
+        </div>
+        <h2 id="handoff-modal-title" class="section-heading">Handoff Móvil para Receptor</h2>
+        <p class="body-copy-sm">
+          Escanea este QR con tu smartphone para abrir la vista del Proveedor (<span class="mono-inline">capture="environment"</span>) sincronizada en vivo por <span class="mono-inline">/api/stream</span>.
+        </p>
+      </div>
+
+      <div class="handoff-qr-showcase">
+        <div class="qr-frame">
+          <canvas id="modal-handoff-qr" width="196" height="196" aria-label="Código QR de Handoff móvil"></canvas>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label for="handoff-url-input" class="field-label">
+          URL Deep-Link <span class="label-muted">(editable si usas IP LAN local)</span>
+        </label>
+        <div class="handoff-url-row">
+          <input id="handoff-url-input" type="url" class="input-control mono-num" spellcheck="false">
+          <button type="button" id="btn-copy-handoff-url" class="btn-secondary btn-compact">Copiar</button>
+        </div>
+      </div>
+
+      <div class="modal-actions-bar">
+        <button type="button" id="btn-switch-to-provider" class="btn-primary btn-compact">
+          Ir a Vista Receptor Aquí [3]
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =====================================================================
+       DOCK FLOTANTE INFERIOR ("COMMAND DECK" en bottom: 20px + Atajos 1-4)
+       ===================================================================== -->
+  <nav id="command-deck" class="command-deck" aria-label="Command Deck — Selector espacial de vistas (atajos 1 al 4)">
+    <div id="deck-track" class="deck-track">
+      <div id="deck-magnetic-dial" class="deck-magnetic-dial" aria-hidden="true"></div>
+
+      <button type="button" class="deck-btn is-active" data-view="split" data-index="0" aria-pressed="true" aria-keyshortcuts="1" title="1: Split Workspace">
+        <kbd class="deck-kbd mono-num">1</kbd>
+        <span class="deck-label-full">Split Workspace</span>
+        <span class="deck-label-short">Split</span>
+      </button>
+
+      <button type="button" class="deck-btn" data-view="emitter" data-index="1" aria-pressed="false" aria-keyshortcuts="2" title="2: Emisor">
+        <kbd class="deck-kbd mono-num">2</kbd>
+        <span class="deck-label-full">Emisor</span>
+        <span class="deck-label-short">Emisor</span>
+      </button>
+
+      <button type="button" class="deck-btn" data-view="provider" data-index="2" aria-pressed="false" aria-keyshortcuts="3" title="3: Receptor">
+        <kbd class="deck-kbd mono-num">3</kbd>
+        <span class="deck-label-full">Receptor</span>
+        <span class="deck-label-short">Receptor</span>
+      </button>
+
+      <button type="button" class="deck-btn" data-view="ledger" data-index="3" aria-pressed="false" aria-keyshortcuts="4" title="4: Bóveda Ledger SHA-256">
+        <kbd class="deck-kbd mono-num">4</kbd>
+        <span class="deck-label-full">Bóveda Ledger SHA-256</span>
+        <span class="deck-label-short">Ledger</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Región de Notificaciones No Bloqueantes -->
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+</body>
+</html>
