@@ -2379,7 +2379,7 @@
 
     dom.btnCreateDeal.disabled = state.isCreatingDeal;
     dom.btnCreateDealLabel.textContent = state.isCreatingDeal
-      ? 'Estructurando con Gemini 3.5 Flashlight…'
+      ? 'Estructurando con Gemini 3.5 Flash-lite…'
       : 'Estructurar Pacto & Generar CoDi';
 
     if (!deal) {
@@ -2706,7 +2706,7 @@
       dom.btnSubmitEvidence.disabled = isRejectedTerminal || scanning || !state.compressedEvidence;
       dom.btnClearEvidence.disabled = isRejectedTerminal || scanning;
       dom.btnSubmitEvidenceText.textContent = scanning
-        ? 'Auditando con Gemini 3.5 Flashlight…'
+        ? 'Auditando con Gemini 3.5 Flash-lite…'
         : 'Auditar Evidencia & Liberar Fondos';
     } else {
       dom.evidencePreviewStage.hidden = true;
@@ -3503,7 +3503,7 @@
     </dl>
 
     <section class="acta-box">
-      <span class="overline">Dictamen pericial · Gemini 3.5 Flashlight</span>
+      <span class="overline">Dictamen pericial · Gemini 3.5 Flash-lite</span>
       <p>${escapeHtml(certificateText)}</p>
     </section>
 
