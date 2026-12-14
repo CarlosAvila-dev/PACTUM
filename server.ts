@@ -239,6 +239,9 @@ function getLocalBaseUrl(req: Request): string {
 
 export const app = express();
 
+// Railway opera detrás de un reverse proxy; confiar en el primer salto para X-Forwarded-For / rate-limit
+app.set('trust proxy', 1);
+
 app.disable('x-powered-by');
 
 // Helmet con Content-Security-Policy ajustada a los assets estáticos, Tailwind CDN, Google Fonts y QRCode de /public
@@ -1295,12 +1298,19 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   }
 
   if (err instanceof PeyGatewayError) {
-    res.status(err.statusCode).json({
+    const errorResponse: Record<string, unknown> = {
       code: err.code,
       error: err.code,
       message: err.message,
       details: err.details,
-    });
+    };
+    if (err.upstreamStatus !== undefined) {
+      errorResponse.upstreamStatus = err.upstreamStatus;
+    }
+    if (err.upstreamBody !== undefined) {
+      errorResponse.upstreamBody = err.upstreamBody;
+    }
+    res.status(err.statusCode).json(errorResponse);
     return;
   }
 

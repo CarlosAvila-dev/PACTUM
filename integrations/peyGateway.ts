@@ -18,6 +18,7 @@ import {
 } from '../storage/db';
 
 export const CODI_TTL_SECONDS = 180;
+export const PEY_MIN_EXPIRATION_SECONDS = 360;
 export const DEFAULT_PEY_API_BASE_URL = 'https://api.pey.mx';
 const PEY_HTTP_TIMEOUT_MS = 10_000;
 
@@ -120,13 +121,24 @@ export class PeyGatewayError extends Error {
   public readonly code: string;
   public readonly statusCode: number;
   public readonly details?: unknown;
+  public readonly upstreamStatus?: number;
+  public readonly upstreamBody?: unknown;
 
-  constructor(code: string, message: string, statusCode = 502, details?: unknown) {
+  constructor(
+    code: string,
+    message: string,
+    statusCode = 502,
+    details?: unknown,
+    upstreamStatus?: number,
+    upstreamBody?: unknown,
+  ) {
     super(message);
     this.name = 'PeyGatewayError';
     this.code = code;
     this.statusCode = statusCode;
     this.details = details;
+    this.upstreamStatus = upstreamStatus;
+    this.upstreamBody = upstreamBody;
   }
 }
 
@@ -220,6 +232,56 @@ function redactPeySensitiveText(text: string): string {
     .replace(/whsec_[A-Za-z0-9+/=_-]+/g, '[REDACTED_WEBHOOK_SECRET]');
 }
 
+function redactPeySensitiveValue(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return redactPeySensitiveText(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactPeySensitiveValue(item));
+  }
+  if (value && typeof value === 'object') {
+    const sanitized: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (/^(authorization|x-api-key|apiKey|secret|webhookSecret)$/i.test(key)) {
+        sanitized[key] = '[REDACTED]';
+      } else {
+        sanitized[key] = redactPeySensitiveValue(entry);
+      }
+    }
+    return sanitized;
+  }
+  return value;
+}
+
+function extractPeyErrorMessage(parsedBody: unknown, status: number): string {
+  if (typeof parsedBody === 'string' && parsedBody.trim().length > 0) {
+    return parsedBody.trim();
+  }
+  if (parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
+    const obj = parsedBody as Record<string, unknown>;
+    if (typeof obj.message === 'string' && obj.message.trim().length > 0) {
+      return obj.message.trim();
+    }
+    if (Array.isArray(obj.message) && obj.message.length > 0) {
+      return obj.message.map((item) => String(item)).join('; ');
+    }
+    if (typeof obj.error === 'string' && obj.error.trim().length > 0) {
+      return obj.error.trim();
+    }
+    if (obj.error && typeof obj.error === 'object') {
+      const nestedError = obj.error as Record<string, unknown>;
+      if (typeof nestedError.message === 'string' && nestedError.message.trim().length > 0) {
+        return nestedError.message.trim();
+      }
+      return JSON.stringify(obj.error);
+    }
+    if (Object.keys(obj).length > 0) {
+      return JSON.stringify(obj);
+    }
+  }
+  return `api.pey.mx responded with HTTP ${status}`;
+}
+
 /**
  * Convierte centavos enteros a monto numérico MXN con máximo 2 decimales exactos para `api.pey.mx`.
  */
@@ -288,7 +350,10 @@ export function mxnToCentsExact(mxnValue: number | string): number {
  */
 export function sanitizeCodiConcept(rawConcept: string, challengeCode?: string): string {
   const cleaned = rawConcept
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
     .replace(/[\x00-\x1F\x7F]/g, ' ')
+    .replace(/[^A-Za-z0-9 .,#:-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -420,18 +485,25 @@ export async function createCodiCharge(
   }
 
   const endpoint = method === 'QR' ? '/codi/qr' : '/codi/pn';
+  // api.pey.mx exige expiration === 0 (sin expiración) o >= 360 segundos (6 min);
+  // PACTUM mantiene su TTL interno de custodia (180s) de forma independiente.
+  const peyExpirationSeconds = Math.max(expirationSeconds, PEY_MIN_EXPIRATION_SECONDS);
+  // api.pey.mx solo acepta valores escalares planos en metadata (sin objetos anidados)
+  // y los devuelve dentro de payload.metadata.externalMetadata en webhooks.
+  const metadata: Record<string, string | number> = {
+    dealId,
+    amountCents: input.amountCents,
+  };
+  if (input.challengeCode) {
+    metadata.challengeCode = input.challengeCode;
+  }
+
   const requestBody: Record<string, unknown> = {
     amount: amountMxn,
     concept,
-    expiration: expirationSeconds,
+    expiration: peyExpirationSeconds,
     numRef,
-    metadata: {
-      externalMetadata: {
-        dealId,
-        amountCents: input.amountCents,
-        challengeCode: input.challengeCode,
-      },
-    },
+    metadata,
   };
 
   if (method === 'PUSH' && cleanPhone) {
@@ -451,38 +523,50 @@ export async function createCodiCharge(
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'X-Idempotency-Key': `pactum-codi-${dealId}-${method.toLowerCase()}`,
       },
       body: JSON.stringify(requestBody),
       signal: controller.signal,
     });
 
     const rawText = await response.text();
-    let parsedData: Record<string, unknown> = {};
+    let parsedBody: unknown = {};
     if (rawText.trim().length > 0) {
       try {
-        parsedData = JSON.parse(rawText) as Record<string, unknown>;
+        parsedBody = JSON.parse(rawText) as unknown;
       } catch {
-        parsedData = { raw: rawText };
+        parsedBody = { raw: rawText };
       }
     }
 
     if (!response.ok) {
-      const remoteMessage =
-        typeof parsedData.message === 'string'
-          ? parsedData.message
-          : typeof parsedData.error === 'string'
-            ? parsedData.error
-            : `api.pey.mx responded with HTTP ${response.status}`;
+      const sanitizedBody = redactPeySensitiveValue(parsedBody);
+      const remoteMessage = redactPeySensitiveText(
+        extractPeyErrorMessage(sanitizedBody, response.status),
+      );
+      const errorDetails = {
+        endpoint,
+        upstreamStatus: response.status,
+        upstreamBody: sanitizedBody,
+      };
+
+      console.error('[PACTUM][pey] Upstream error', errorDetails);
 
       throw new PeyGatewayError(
         'PEY_UPSTREAM_ERROR',
-        `Error creating CoDi ${method} charge at api.pey.mx: ${redactPeySensitiveText(remoteMessage)}`,
+        `Error creating CoDi ${method} charge at api.pey.mx (HTTP ${response.status}): ${remoteMessage}`,
         response.status >= 400 && response.status < 500
           ? mapUpstreamStatus(response.status)
           : 502,
+        errorDetails,
+        response.status,
+        sanitizedBody,
       );
     }
+
+    const parsedData =
+      parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)
+        ? (parsedBody as Record<string, unknown>)
+        : {};
 
     const nestedData =
       parsedData.data && typeof parsedData.data === 'object'
