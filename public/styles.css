@@ -2721,22 +2721,30 @@ html {
    17. Impresión Limpia del Acta Foliada
    -------------------------------------------------------------------------- */
 @media print {
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
   .topbar,
   .command-deck,
   .workspace-main,
   .ledger-vault-overlay,
   .toast-region,
   .modal-top-bar,
-  .modal-actions-bar {
+  .modal-actions-bar,
+  .acta-watermark {
     display: none !important;
   }
 
+  html,
+  body,
   .pactum-body,
   .modal-backdrop,
   .acta-card {
     position: static;
     background: #080612 !important;
-    color: #f5f3ff !important;
+    color: #F8FAFC !important;
     max-height: none;
     overflow: visible;
     box-shadow: none;

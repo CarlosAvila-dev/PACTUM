@@ -3108,6 +3108,446 @@
     dom.actaModal.hidden = true;
   }
 
+  let cachedHorizontalLogoDataUrl = null;
+
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function loadImageForPrint(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      const timer = setTimeout(() => {
+        reject(new Error('Timeout cargando logotipo'));
+      }, 4000);
+      img.onload = () => {
+        clearTimeout(timer);
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          resolve(img);
+        } else {
+          reject(new Error('Imagen de logotipo vacía'));
+        }
+      };
+      img.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error('Error cargando logotipo'));
+      };
+      img.src = src;
+    });
+  }
+
+  function convertLogoImageToDataUrl(img) {
+    const srcW = img.naturalWidth;
+    const srcH = img.naturalHeight;
+    if (!srcW || !srcH) {
+      throw new Error('Dimensiones de logotipo inválidas');
+    }
+
+    let cropX = 0;
+    let cropY = 0;
+    let cropW = srcW;
+    let cropH = srcH;
+
+    // Recortar margen transparente para que height: 36px muestre el wordmark nítido y proporcionado
+    try {
+      const probeCanvas = document.createElement('canvas');
+      probeCanvas.width = srcW;
+      probeCanvas.height = srcH;
+      const probeCtx = probeCanvas.getContext('2d');
+      if (probeCtx) {
+        probeCtx.drawImage(img, 0, 0, srcW, srcH);
+        const { data } = probeCtx.getImageData(0, 0, srcW, srcH);
+        let minX = srcW;
+        let minY = srcH;
+        let maxX = -1;
+        let maxY = -1;
+        const step = srcW > 1024 || srcH > 1024 ? 4 : 1;
+
+        for (let y = 0; y < srcH; y += step) {
+          const rowOffset = y * srcW * 4;
+          for (let x = 0; x < srcW; x += step) {
+            if (data[rowOffset + x * 4 + 3] > 20) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+
+        if (maxX >= minX && maxY >= minY) {
+          const pad = Math.max(8, step * 3);
+          cropX = Math.max(0, minX - pad);
+          cropY = Math.max(0, minY - pad);
+          cropW = Math.min(srcW - cropX, maxX - minX + pad * 2);
+          cropH = Math.min(srcH - cropY, maxY - minY + pad * 2);
+        }
+      }
+    } catch {
+      // Si getImageData no está disponible, usar el lienzo completo
+    }
+
+    const targetH = Math.min(cropH, 216);
+    const targetW = Math.max(1, Math.round((cropW / cropH) * targetH));
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = targetW;
+    outCanvas.height = targetH;
+    const outCtx = outCanvas.getContext('2d');
+    if (!outCtx) {
+      throw new Error('Contexto canvas no disponible');
+    }
+    outCtx.imageSmoothingEnabled = true;
+    outCtx.imageSmoothingQuality = 'high';
+    outCtx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, targetW, targetH);
+    return outCanvas.toDataURL('image/png');
+  }
+
+  async function getHorizontalLogoDataUrl() {
+    if (cachedHorizontalLogoDataUrl) {
+      return cachedHorizontalLogoDataUrl;
+    }
+
+    const fallbackUrl = `${window.location.origin}/assets/pactum-horizontal.png`;
+
+    try {
+      const existingLogo = document.querySelector('.brand-logo-horizontal');
+      const img =
+        existingLogo && existingLogo.complete && existingLogo.naturalWidth > 0
+          ? existingLogo
+          : await loadImageForPrint('/assets/pactum-horizontal.png');
+      const dataUrl = convertLogoImageToDataUrl(img);
+      if (dataUrl && dataUrl.startsWith('data:image/')) {
+        cachedHorizontalLogoDataUrl = dataUrl;
+        return dataUrl;
+      }
+    } catch {
+      // Fallback a URL absoluta del mismo origen
+    }
+
+    return fallbackUrl;
+  }
+
+  async function printActaFoliada() {
+    const deal = getActiveDeal();
+    if (!deal) return;
+
+    const settlementHash = findDealSettlementHash(deal.id);
+    const folio = `FOLIO · PACTUM-${deal.id.toUpperCase()}`;
+    const amount = `${formatCentsMxn(deal.amountCents)} MXN`;
+    const dealTitle = deal.title || '—';
+    const timestamp = deal.updatedAt || deal.createdAt || new Date().toISOString();
+    const challenge = `${deal.challengeCode} · DETECTADO EN ESCENA`;
+    const confidence = deal.aiAudit ? formatConfidence(deal.aiAudit.confidence) : '100%';
+    const certificateText =
+      (deal.aiAudit && (deal.aiAudit.certificateText || deal.aiAudit.reasoning)) ||
+      'Liquidación condicional auditada y asentada en libro mayor encadenado por SHA-256.';
+    const stateLabel = formatStateLabel(deal.state);
+
+    const logoSrc = await getHorizontalLogoDataUrl();
+    const printWindow = window.open('', '_blank', 'width=900,height=1100');
+
+    if (!printWindow) {
+      showToast('Ventana emergente bloqueada; usando impresión directa del navegador.', 'alert');
+      window.print();
+      return;
+    }
+
+    const printHtml = `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>${escapeHtml(folio)} — Acta Foliada PACTUM</title>
+  <style>
+    @page {
+      size: auto;
+      margin: 0;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      background: #080612;
+      color: #F8FAFC;
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .acta-page {
+      min-height: 100vh;
+      padding: 40px 44px;
+      background:
+        radial-gradient(circle at 12% 0%, rgba(124, 58, 237, 0.24), transparent 44%),
+        radial-gradient(circle at 88% 100%, rgba(91, 33, 182, 0.2), transparent 42%),
+        #080612;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .acta-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid rgba(168, 85, 247, 0.28);
+    }
+
+    .acta-logo {
+      height: 36px;
+      width: auto;
+      display: block;
+      object-fit: contain;
+    }
+
+    .acta-header-meta {
+      text-align: right;
+    }
+
+    .overline {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: #c4b5fd;
+    }
+
+    .verified-overline {
+      color: #34d399;
+    }
+
+    .mono {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .acta-title-block {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .acta-title {
+      margin: 0;
+      font-family: 'Space Grotesk', 'Plus Jakarta Sans', system-ui, sans-serif;
+      font-size: 28px;
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+      color: #F8FAFC;
+    }
+
+    .acta-folio {
+      margin: 0;
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      color: #e9d5ff;
+    }
+
+    .acta-amount-card {
+      padding: 24px;
+      border-radius: 16px;
+      background: rgba(17, 13, 34, 0.92);
+      border: 1px solid rgba(16, 185, 129, 0.42);
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .acta-amount-value {
+      font-size: 36px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #F8FAFC;
+    }
+
+    .state-pill {
+      display: inline-block;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: #6ee7b7;
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid rgba(16, 185, 129, 0.42);
+    }
+
+    .acta-grid {
+      margin: 0;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .acta-item {
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: rgba(17, 13, 34, 0.86);
+      border: 1px solid rgba(168, 85, 247, 0.22);
+    }
+
+    .acta-item dd {
+      margin: 6px 0 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: #F8FAFC;
+      overflow-wrap: break-word;
+    }
+
+    .acta-box {
+      padding: 16px 18px;
+      border-radius: 12px;
+      background: rgba(17, 13, 34, 0.86);
+      border: 1px solid rgba(168, 85, 247, 0.24);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .acta-box p {
+      margin: 0;
+      font-size: 14px;
+      line-height: 1.55;
+      color: #e2e8f0;
+    }
+
+    .acta-hash {
+      margin: 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: rgba(8, 6, 18, 0.82);
+      border: 1px solid rgba(168, 85, 247, 0.28);
+      font-size: 12px;
+      color: #e9d5ff;
+      word-break: break-all;
+    }
+
+    .acta-footer {
+      margin-top: auto;
+      padding-top: 16px;
+      border-top: 1px solid rgba(168, 85, 247, 0.2);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 11px;
+      color: #9e8fc4;
+    }
+
+    @media print {
+      * {
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
+
+      body {
+        background: #080612 !important;
+        color: #F8FAFC !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="acta-page">
+    <header class="acta-header">
+      <img id="acta-print-logo" src="${escapeHtml(logoSrc)}" alt="PACTUM" class="acta-logo" style="height: 36px; width: auto;">
+      <div class="acta-header-meta">
+        <div class="overline verified-overline">Certificado criptográfico de liquidación</div>
+        <div class="acta-folio mono">${escapeHtml(folio)}</div>
+      </div>
+    </header>
+
+    <section class="acta-title-block">
+      <h1 class="acta-title">Acta Foliada de Liquidación Condicional</h1>
+      <p class="acta-folio mono">${escapeHtml(timestamp)}</p>
+    </section>
+
+    <section class="acta-amount-card">
+      <span class="overline">Importe liquidado sin contracargo</span>
+      <div class="acta-amount-value mono">${escapeHtml(amount)}</div>
+      <span class="state-pill">${escapeHtml(stateLabel)}</span>
+    </section>
+
+    <dl class="acta-grid">
+      <div class="acta-item">
+        <dt class="overline">Concepto del pacto</dt>
+        <dd>${escapeHtml(dealTitle)}</dd>
+      </div>
+      <div class="acta-item">
+        <dt class="overline">Timestamp UTC</dt>
+        <dd class="mono">${escapeHtml(timestamp)}</dd>
+      </div>
+      <div class="acta-item">
+        <dt class="overline">Código reto verificado</dt>
+        <dd class="mono">${escapeHtml(challenge)}</dd>
+      </div>
+      <div class="acta-item">
+        <dt class="overline">Confianza Visión IA</dt>
+        <dd class="mono">${escapeHtml(confidence)}</dd>
+      </div>
+    </dl>
+
+    <section class="acta-box">
+      <span class="overline">Dictamen pericial · Gemini 3.5 Flashlight</span>
+      <p>${escapeHtml(certificateText)}</p>
+    </section>
+
+    <section class="acta-box">
+      <span class="overline">Sello en Libro Mayor SHA-256</span>
+      <code class="acta-hash mono">${escapeHtml(settlementHash)}</code>
+    </section>
+
+    <footer class="acta-footer">
+      <span>PACTUM · Programmable Escrow &amp; Conditional Settlement Engine</span>
+      <span class="mono">SHA-256 VERIFIED</span>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      var printed = false;
+      var img = document.getElementById('acta-print-logo');
+      var fallbackTimer = setTimeout(triggerPrint, 300);
+
+      function triggerPrint() {
+        if (printed) return;
+        printed = true;
+        clearTimeout(fallbackTimer);
+        window.focus();
+        window.print();
+      }
+
+      if (!img || (img.complete && img.naturalWidth > 0)) {
+        setTimeout(triggerPrint, 30);
+      } else {
+        img.onload = triggerPrint;
+        img.onerror = triggerPrint;
+      }
+    })();
+  <\/script>
+</body>
+</html>`;
+
+    printWindow.document.open();
+    printWindow.document.write(printHtml);
+    printWindow.document.close();
+  }
+
   function openHandoffModal() {
     const deal = getActiveDeal();
     if (!deal) {
@@ -3385,7 +3825,7 @@
       copyToClipboard(hash, 'Sello SHA-256 del Acta copiado');
     });
 
-    dom.btnPrintActa.addEventListener('click', () => window.print());
+    dom.btnPrintActa.addEventListener('click', printActaFoliada);
 
     dom.btnCopyActaSummary.addEventListener('click', () => {
       const deal = getActiveDeal();
