@@ -1,0 +1,28 @@
+# Dependencias y compilación
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+
+# Variables de entorno y secretos (NUNCA subir a GitHub)
+.env
+.env.*
+!.env.example
+
+# Base de datos local y respaldos 
+storage/db.json
+storage/db_*.json
+*.db
+*.sqlite
+
+# Logs y temporales
+logs/
+*.log
+npm-debug.log*
+.cache/
+
+# Sistema operativo y editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
