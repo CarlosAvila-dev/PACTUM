@@ -38,12 +38,20 @@ import {
 } from './core/stateMachine';
 import type { Deal, DealState } from './core/types';
 import {
+  buildSignedPeyWebhook,
+  PeyAmountMismatchError,
+  processPeyWebhook,
+} from './integrations/peyGateway';
+import { EnvironmentValidationError, validateEnvironment } from './server';
+import {
   claimWebhookIdempotency,
   ensureDbInitialized,
   getAllDeals,
   getDbFilePath,
   isWebhookProcessed,
   saveDeal,
+  waitForDbIdle,
+  withDbTransaction,
 } from './storage/db';
 
 interface TestCase {
@@ -144,7 +152,7 @@ test('StateMachine: permite el flujo legal completo y asigna TTL de 300s al fond
   assert.equal(awaiting.state, 'AWAITING_CODI');
   assert.equal(draft.state, 'DRAFT', 'transitionDeal no debe mutar el objeto original');
 
-  const locked = transitionDeal(awaiting, 'FUNDS_LOCKED', { now: t0 + 5000 });
+  const locked = transitionDeal(awaiting, 'FUNDS_LOCKED', { now: t0 + 5000, ttlSeconds: 300 });
   assert.equal(locked.state, 'FUNDS_LOCKED');
   assert.equal(locked.expiresAt, new Date(t0 + 5000 + 300_000).toISOString());
 
@@ -174,14 +182,21 @@ test('StateMachine: bloquea todas las transiciones ilegales (saltos, retrocesos,
     // Saltos ilegales hacia adelante
     ['DRAFT', 'FUNDS_LOCKED'],
     ['DRAFT', 'EVIDENCE_SUBMITTED'],
+    ['DRAFT', 'READY_FOR_HANDSHAKE'],
+    ['DRAFT', 'FULFILLED'],
     ['DRAFT', 'VERIFIED_RELEASED'],
     ['DRAFT', 'REJECTED'],
     ['DRAFT', 'EXPIRED'],
     ['AWAITING_CODI', 'EVIDENCE_SUBMITTED'],
+    ['AWAITING_CODI', 'READY_FOR_HANDSHAKE'],
+    ['AWAITING_CODI', 'FULFILLED'],
     ['AWAITING_CODI', 'VERIFIED_RELEASED'],
     ['AWAITING_CODI', 'REJECTED'],
+    ['FUNDS_LOCKED', 'READY_FOR_HANDSHAKE'],
+    ['FUNDS_LOCKED', 'FULFILLED'],
     ['FUNDS_LOCKED', 'VERIFIED_RELEASED'],
     ['FUNDS_LOCKED', 'REJECTED'],
+    ['EVIDENCE_SUBMITTED', 'FULFILLED'],
     // Retrocesos ilegales
     ['AWAITING_CODI', 'DRAFT'],
     ['FUNDS_LOCKED', 'AWAITING_CODI'],
@@ -189,6 +204,11 @@ test('StateMachine: bloquea todas las transiciones ilegales (saltos, retrocesos,
     ['EVIDENCE_SUBMITTED', 'FUNDS_LOCKED'],
     ['EVIDENCE_SUBMITTED', 'AWAITING_CODI'],
     ['EVIDENCE_SUBMITTED', 'DRAFT'],
+    ['READY_FOR_HANDSHAKE', 'EVIDENCE_SUBMITTED'],
+    ['READY_FOR_HANDSHAKE', 'FUNDS_LOCKED'],
+    ['READY_FOR_HANDSHAKE', 'AWAITING_CODI'],
+    ['READY_FOR_HANDSHAKE', 'DRAFT'],
+    ['READY_FOR_HANDSHAKE', 'REJECTED'],
   ];
 
   // Auto-transiciones ilegales
@@ -197,7 +217,7 @@ test('StateMachine: bloquea todas las transiciones ilegales (saltos, retrocesos,
   }
 
   // Estados terminales: ninguna salida permitida
-  for (const terminal of ['VERIFIED_RELEASED', 'REJECTED', 'EXPIRED'] as const) {
+  for (const terminal of ['FULFILLED', 'VERIFIED_RELEASED', 'REJECTED', 'EXPIRED'] as const) {
     for (const target of DEAL_STATES) {
       illegalPairs.push([terminal, target]);
     }
@@ -218,7 +238,7 @@ test('StateMachine: bloquea liberación con auditoría rechazada y evidencia tra
   const locked = transitionDeal(
     transitionDeal(buildSampleDeal(), 'AWAITING_CODI', { now: t0 }),
     'FUNDS_LOCKED',
-    { now: t0 },
+    { now: t0, ttlSeconds: 300 },
   );
 
   // Evidencia fuera de TTL (301 segundos después)
@@ -734,6 +754,132 @@ test('DoubleLock: READY_FOR_HANDSHAKE -> FULFILLED y validación de NIP 6 dígit
   });
   assert.equal(replayPin.valid, false);
   assert.equal(replayPin.reason, 'TOKEN_ALREADY_USED');
+});
+
+// ============================================================================
+// 5. IDEMPOTENCIA E2E DE WEBHOOK-ID, MUTEX DRAIN Y FAIL-FAST DE ENTORNO
+// ============================================================================
+
+test('PeyGateway: idempotencia estricta de webhook-id (replay secuencial y concurrente) y monto exacto', async () => {
+  await resetSeed();
+
+  const secret = `whsec_${Buffer.from('pactum-webhook-idempotency-test-32b').toString('base64')}`;
+  const nowMs = Date.now();
+  const timestampSeconds = Math.floor(nowMs / 1000);
+  const awaitingDeal = transitionDeal(
+    buildSampleDeal({
+      id: 'deal-wh-idemp-001',
+      amountCents: 150000,
+    }),
+    'AWAITING_CODI',
+    {
+      now: nowMs,
+      patch: {
+        peyChargeId: 'pey_codi_idemp_001',
+        expiresAt: new Date(nowMs + 300_000).toISOString(),
+      },
+    },
+  );
+  await saveDeal(awaitingDeal);
+
+  // 1) Monto alterado (149999 vs 150000) -> rechazado con PeyAmountMismatchError
+  const wrongAmountEnvelope = buildSignedPeyWebhook({
+    deal: awaitingDeal,
+    paidCents: 149999,
+    webhookId: 'msg_pey_wrong_amount_001',
+    secret,
+    timestampSeconds,
+  });
+  await assert.rejects(
+    () => processPeyWebhook(wrongAmountEnvelope.rawBody, wrongAmountEnvelope.headers, { secret, nowMs }),
+    PeyAmountMismatchError,
+  );
+
+  // 2) Dos entregas simultáneas del mismo webhook-id -> exactamente 1 procesada y 1 idempotente
+  const signedEnvelope = buildSignedPeyWebhook({
+    deal: awaitingDeal,
+    webhookId: 'msg_pey_replay_exact_001',
+    secret,
+    timestampSeconds,
+  });
+
+  const [res1, res2] = await Promise.all([
+    processPeyWebhook(signedEnvelope.rawBody, signedEnvelope.headers, { secret, nowMs }),
+    processPeyWebhook(signedEnvelope.rawBody, signedEnvelope.headers, { secret, nowMs }),
+  ]);
+
+  const freshCount = [res1, res2].filter((r) => !r.idempotent).length;
+  const idempotentCount = [res1, res2].filter((r) => r.idempotent).length;
+  assert.equal(freshCount, 1, 'Solo una entrega concurrente debe asentar fondos');
+  assert.equal(idempotentCount, 1, 'La segunda entrega concurrente debe responder idempotent=true');
+
+  // 3) Replay posterior secuencial -> idempotent=true sin duplicar asiento en ledger
+  const res3 = await processPeyWebhook(signedEnvelope.rawBody, signedEnvelope.headers, {
+    secret,
+    nowMs: nowMs + 1_000,
+  });
+  assert.equal(res3.idempotent, true);
+  assert.equal(res3.deal.state, 'FUNDS_LOCKED');
+
+  const ledger = await getLedger();
+  const entriesForDeal = ledger.filter((e) => e.dealId === 'deal-wh-idemp-001');
+  assert.equal(entriesForDeal.length, 1, 'El ledger debe contener exactamente un asiento FUNDS_LOCKED');
+  assert.equal((await verifyLedger()).valid, true);
+});
+
+test('DB & Server: waitForDbIdle espera transacciones en vuelo y validateEnvironment aplica fail-fast', async () => {
+  await resetSeed();
+
+  // Verificar que waitForDbIdle espera hasta que finalice una transacción activa en el mutex
+  let txCompleted = false;
+  const inFlightTx = withDbTransaction(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    txCompleted = true;
+  });
+
+  await waitForDbIdle();
+  assert.equal(txCompleted, true, 'waitForDbIdle debe resolver solo cuando el mutex queda libre');
+  await inFlightTx;
+
+  // Fail-fast en producción ante secretos faltantes o placeholders
+  assert.throws(
+    () =>
+      validateEnvironment({
+        NODE_ENV: 'production',
+        PORT: '3000',
+        GEMINI_API_KEY: 'your_gemini_api_key_here',
+        PEY_WEBHOOK_SECRET: '',
+        PACTUM_HMAC_SECRET: 'replace_with_a_long_random_hex_secret_for_rotating_hmac_tokens',
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof EnvironmentValidationError);
+      assert.deepEqual(err.missing, ['GEMINI_API_KEY', 'PEY_WEBHOOK_SECRET', 'PACTUM_HMAC_SECRET']);
+      return true;
+    },
+  );
+
+  // Fail-fast ante PORT inválido incluso en desarrollo
+  assert.throws(
+    () =>
+      validateEnvironment({
+        NODE_ENV: 'development',
+        PORT: '99999',
+      }),
+    EnvironmentValidationError,
+  );
+
+  // Configuración válida de producción pasa sin errores
+  const validProd = validateEnvironment({
+    NODE_ENV: 'production',
+    PORT: '8080',
+    DEAL_TTL_SECONDS: '300',
+    GEMINI_API_KEY: 'AIzaSyTestValidProductionKey123456',
+    PEY_API_BASE_URL: 'https://api.pey.mx',
+    PEY_WEBHOOK_SECRET: `whsec_${Buffer.from('prod-webhook-key-32bytes-exact!!').toString('base64')}`,
+    PACTUM_HMAC_SECRET: '0123456789abcdef0123456789abcdef',
+  });
+  assert.equal(validProd.valid, true);
+  assert.equal(validProd.strict, true);
 });
 
 // ============================================================================

@@ -59,6 +59,7 @@ import {
   getAllDeals,
   getDealById,
   saveDeal,
+  waitForDbIdle,
 } from './storage/db';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -67,6 +68,216 @@ const PUBLIC_DIR = path.resolve(__dirname, 'public');
 
 const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
 const TTL_WORKER_INTERVAL_MS = 1_000;
+const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 10_000;
+
+export type LogLevel = 'info' | 'warn' | 'error';
+
+const SERVICE_NAME = 'pactum-escrow-engine';
+
+function redactSensitiveString(value: string): string {
+  return value
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_GEMINI_KEY]')
+    .replace(/whsec_[A-Za-z0-9+/=_-]+/g, '[REDACTED_WEBHOOK_SECRET]')
+    .replace(/(Bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
+    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
+function formatErrorForLog(err: unknown, includeStack = true): Record<string, unknown> {
+  if (err instanceof Error) {
+    const record: Record<string, unknown> = {
+      name: err.name,
+      message: redactSensitiveString(err.message),
+    };
+    const maybeCode = (err as { code?: unknown }).code;
+    if (typeof maybeCode === 'string' || typeof maybeCode === 'number') {
+      record.code = maybeCode;
+    }
+    if (includeStack && typeof err.stack === 'string') {
+      record.stack = redactSensitiveString(err.stack);
+    }
+    return record;
+  }
+  return {
+    message: redactSensitiveString(String(err)),
+  };
+}
+
+/**
+ * Logger JSON estructurado estándar para eventos críticos de ciclo de vida,
+ * seguridad, webhooks, auditoría IA y errores del servidor.
+ */
+export function logJson(
+  level: LogLevel,
+  event: string,
+  context: Record<string, unknown> = {},
+): void {
+  const payload = {
+    timestamp: new Date().toISOString(),
+    level,
+    service: SERVICE_NAME,
+    event,
+    ...context,
+  };
+  const serialized = JSON.stringify(payload);
+  if (level === 'error') {
+    console.error(serialized);
+  } else if (level === 'warn') {
+    console.warn(serialized);
+  } else {
+    console.log(serialized);
+  }
+}
+
+export interface EnvValidationReport {
+  nodeEnv: string;
+  strict: boolean;
+  valid: boolean;
+  missing: string[];
+  invalid: string[];
+  warnings: string[];
+}
+
+export class EnvironmentValidationError extends Error {
+  public readonly code = 'ENV_VALIDATION_FAILED';
+  public readonly missing: string[];
+  public readonly invalid: string[];
+  public readonly warnings: string[];
+
+  constructor(report: EnvValidationReport) {
+    const parts: string[] = [];
+    if (report.missing.length > 0) {
+      parts.push(`missing=[${report.missing.join(', ')}]`);
+    }
+    if (report.invalid.length > 0) {
+      parts.push(`invalid=[${report.invalid.join(', ')}]`);
+    }
+    super(`Environment validation failed (${parts.join('; ')})`);
+    this.name = 'EnvironmentValidationError';
+    this.missing = report.missing;
+    this.invalid = report.invalid;
+    this.warnings = report.warnings;
+  }
+}
+
+const ENV_PLACEHOLDERS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  GEMINI_API_KEY: ['your_gemini_api_key_here', 'replace_with_gemini_api_key'],
+  PEY_API_KEY: ['your_pey_api_key_here', 'replace_with_pey_api_key'],
+  PEY_WEBHOOK_SECRET: [
+    'whsec_replace_with_base64_encoded_webhook_secret',
+    'your_pey_webhook_secret_here',
+  ],
+  PACTUM_HMAC_SECRET: [
+    'replace_with_a_long_random_hex_secret_for_rotating_hmac_tokens',
+    'your_hmac_secret_here',
+  ],
+});
+
+function isMissingOrPlaceholder(name: string, value: string | undefined): boolean {
+  const trimmed = (value ?? '').trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  const placeholders = ENV_PLACEHOLDERS[name] ?? [];
+  return placeholders.includes(trimmed);
+}
+
+/**
+ * Validación fail-fast de variables de entorno críticas al iniciar el servidor.
+ * - Siempre falla ante formatos inválidos (`PORT`, `DEAL_TTL_SECONDS`, `PEY_API_BASE_URL`, `whsec_`).
+ * - En `NODE_ENV=production` (o `STRICT_ENV_VALIDATION=true`) exige secretos críticos reales
+ *   (`GEMINI_API_KEY`, `PEY_WEBHOOK_SECRET`, `PACTUM_HMAC_SECRET`) sin placeholders.
+ */
+export function validateEnvironment(env: NodeJS.ProcessEnv = process.env): EnvValidationReport {
+  const nodeEnv = (env.NODE_ENV ?? 'development').trim() || 'development';
+  const strict =
+    nodeEnv === 'production' ||
+    (env.STRICT_ENV_VALIDATION ?? '').trim().toLowerCase() === 'true';
+
+  const missing: string[] = [];
+  const invalid: string[] = [];
+  const warnings: string[] = [];
+
+  const rawPort = (env.PORT ?? '').trim();
+  if (rawPort.length > 0) {
+    if (!/^\d+$/.test(rawPort)) {
+      invalid.push('PORT (must be an integer between 1 and 65535)');
+    } else {
+      const parsedPort = Number.parseInt(rawPort, 10);
+      if (parsedPort < 1 || parsedPort > 65535) {
+        invalid.push('PORT (must be between 1 and 65535)');
+      }
+    }
+  }
+
+  const rawTtl = (env.DEAL_TTL_SECONDS ?? '').trim();
+  if (rawTtl.length > 0) {
+    if (!/^\d+$/.test(rawTtl) || Number.parseInt(rawTtl, 10) < 1) {
+      invalid.push('DEAL_TTL_SECONDS (must be a positive integer)');
+    }
+  }
+
+  const rawPeyBaseUrl = (env.PEY_API_BASE_URL ?? '').trim();
+  if (rawPeyBaseUrl.length > 0) {
+    try {
+      const parsedUrl = new URL(rawPeyBaseUrl);
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        invalid.push('PEY_API_BASE_URL (must use http or https protocol)');
+      }
+    } catch {
+      invalid.push('PEY_API_BASE_URL (must be a valid URL)');
+    }
+  }
+
+  const criticalSecrets = [
+    'GEMINI_API_KEY',
+    'PEY_WEBHOOK_SECRET',
+    'PACTUM_HMAC_SECRET',
+  ] as const;
+
+  for (const key of criticalSecrets) {
+    if (isMissingOrPlaceholder(key, env[key])) {
+      if (strict) {
+        missing.push(key);
+      } else {
+        warnings.push(`${key} no configurada o usa placeholder; operando con fallback de desarrollo`);
+      }
+    }
+  }
+
+  const webhookSecret = (env.PEY_WEBHOOK_SECRET ?? '').trim();
+  if (!isMissingOrPlaceholder('PEY_WEBHOOK_SECRET', webhookSecret)) {
+    if (webhookSecret.startsWith('whsec_')) {
+      const rawSuffix = webhookSecret.slice('whsec_'.length);
+      if (rawSuffix.length === 0 || Buffer.from(rawSuffix, 'base64').length === 0) {
+        invalid.push('PEY_WEBHOOK_SECRET (invalid whsec_ Base64 payload)');
+      }
+    }
+  }
+
+  const hmacSecret = (env.PACTUM_HMAC_SECRET ?? '').trim();
+  if (strict && !isMissingOrPlaceholder('PACTUM_HMAC_SECRET', hmacSecret) && hmacSecret.length < 16) {
+    invalid.push('PACTUM_HMAC_SECRET (must be at least 16 characters in production)');
+  }
+
+  if (isMissingOrPlaceholder('PEY_API_KEY', env.PEY_API_KEY)) {
+    warnings.push('PEY_API_KEY no configurada; cobros CoDi operarán en modo sandbox determinista');
+  }
+
+  const report: EnvValidationReport = {
+    nodeEnv,
+    strict,
+    valid: missing.length === 0 && invalid.length === 0,
+    missing,
+    invalid,
+    warnings,
+  };
+
+  if (!report.valid) {
+    throw new EnvironmentValidationError(report);
+  }
+
+  return report;
+}
 
 interface RawBodyRequest extends Request {
   rawBody?: string;
@@ -89,6 +300,9 @@ const activeAudits = new Set<string>();
 let activeServer: Server | null = null;
 let ttlWorkerTimer: NodeJS.Timeout | null = null;
 let ttlSweepInFlight = false;
+let ttlSweepPromise: Promise<Deal[]> | null = null;
+let isShuttingDown = false;
+let shutdownPromise: Promise<void> | null = null;
 
 /**
  * Deriva un código numérico legible de 6 dígitos (ej. "482 917") sincronizado con la ventana
@@ -167,62 +381,74 @@ function sortDealsNewestFirst(deals: readonly Deal[]): Deal[] {
 }
 
 /**
- * Worker determinista de expiración TTL (180s):
+ * Worker determinista de expiración TTL (300s):
  * Revisa tratos no terminales cuyo `expiresAt` haya vencido y los transiciona a `EXPIRED`.
  */
 export async function sweepExpiredDeals(nowMs: number = Date.now()): Promise<Deal[]> {
-  if (ttlSweepInFlight) {
+  if (ttlSweepInFlight || isShuttingDown) {
     return [];
   }
 
   ttlSweepInFlight = true;
-  const expiredDeals: Deal[] = [];
+  const runSweep = async (): Promise<Deal[]> => {
+    const expiredDeals: Deal[] = [];
 
-  try {
-    const deals = await getAllDeals();
-    for (const deal of deals) {
-      if (isTerminalState(deal.state)) {
-        continue;
-      }
-      // No interrumpir un trato cuya auditoría multimodal Gemini está en vuelo
-      if (activeAudits.has(deal.id)) {
-        continue;
-      }
-      if (!isDealExpired(deal, nowMs)) {
-        continue;
-      }
-
-      try {
-        const latest = await getDealById(deal.id);
-        if (!latest || isTerminalState(latest.state) || activeAudits.has(latest.id)) {
+    try {
+      const deals = await getAllDeals();
+      for (const deal of deals) {
+        if (isTerminalState(deal.state)) {
           continue;
         }
-        if (!isDealExpired(latest, nowMs)) {
+        // No interrumpir un trato cuya auditoría multimodal Gemini está en vuelo
+        if (activeAudits.has(deal.id)) {
+          continue;
+        }
+        if (!isDealExpired(deal, nowMs)) {
           continue;
         }
 
-        const expired = transitionDeal(latest, 'EXPIRED', { now: nowMs });
-        const saved = await saveDeal(expired);
-        expiredDeals.push(saved);
+        try {
+          const latest = await getDealById(deal.id);
+          if (!latest || isTerminalState(latest.state) || activeAudits.has(latest.id)) {
+            continue;
+          }
+          if (!isDealExpired(latest, nowMs)) {
+            continue;
+          }
 
-        broadcastSseEvent(
-          'deal:expired',
-          {
-            deal: saved,
+          const expired = transitionDeal(latest, 'EXPIRED', { now: nowMs });
+          const saved = await saveDeal(expired);
+          expiredDeals.push(saved);
+
+          logJson('info', 'deal.expired', {
             dealId: saved.id,
             previousState: latest.state,
-          },
-          saved.id,
-        );
-      } catch {
-        // Ignorar colisiones benignas si el trato cambió a estado terminal simultáneamente
-      }
-    }
-  } finally {
-    ttlSweepInFlight = false;
-  }
+            expiresAt: saved.expiresAt,
+          });
 
-  return expiredDeals;
+          broadcastSseEvent(
+            'deal:expired',
+            {
+              deal: saved,
+              dealId: saved.id,
+              previousState: latest.state,
+            },
+            saved.id,
+          );
+        } catch {
+          // Ignorar colisiones benignas si el trato cambió a estado terminal simultáneamente
+        }
+      }
+    } finally {
+      ttlSweepInFlight = false;
+      ttlSweepPromise = null;
+    }
+
+    return expiredDeals;
+  };
+
+  ttlSweepPromise = runSweep();
+  return ttlSweepPromise;
 }
 
 function getLocalBaseUrl(req: Request): string {
@@ -246,6 +472,19 @@ export const app = express();
 app.set('trust proxy', 1);
 
 app.disable('x-powered-by');
+
+// Rechazar nuevas peticiones de forma limpia durante graceful shutdown
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  if (isShuttingDown) {
+    res.setHeader('Connection', 'close');
+    res.status(503).json({
+      error: 'SERVER_SHUTTING_DOWN',
+      message: 'El servidor está ejecutando un cierre limpio. Reintenta en unos segundos.',
+    });
+    return;
+  }
+  next();
+});
 
 // Helmet con Content-Security-Policy ajustada a los assets estáticos, Tailwind CDN, Google Fonts y QRCode de /public
 app.use(
@@ -629,6 +868,14 @@ app.post(
 
       const savedDeal = await saveDeal(awaitingDeal);
 
+      logJson('info', 'deal.created', {
+        dealId: savedDeal.id,
+        state: savedDeal.state,
+        amountCents: savedDeal.amountCents,
+        method: codiCharge.method,
+        simulatedCodi: codiCharge.simulated,
+      });
+
       broadcastSseEvent(
         'deal:created',
         {
@@ -754,22 +1001,28 @@ async function handlePeyWebhook(
   const rawBody =
     typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body ?? {});
 
-  console.log('[PACTUM][webhook-pey] Incoming request', {
+  logJson('info', 'webhook.pey.received', {
     method: req.method,
     path: req.originalUrl,
-    webhookId: req.headers['webhook-id'],
-    webhookTimestamp: req.headers['webhook-timestamp'],
+    webhookId: req.headers['webhook-id'] ?? null,
+    webhookTimestamp: req.headers['webhook-timestamp'] ?? null,
     hasSignature: Boolean(req.headers['webhook-signature']),
-    contentType: req.headers['content-type'],
+    contentType: req.headers['content-type'] ?? null,
     rawBodyLength: Buffer.byteLength(rawBody, 'utf8'),
-    body:
-      req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0
-        ? req.body
-        : rawBody,
   });
 
   try {
     const result = await processPeyWebhook(rawBody, req.headers);
+
+    logJson('info', 'webhook.pey.processed', {
+      webhookId: result.webhookId,
+      event: result.event,
+      dealId: result.deal.id,
+      dealState: result.deal.state,
+      idempotent: result.idempotent,
+      paidCents: result.paidCents,
+      expectedCents: result.expectedCents,
+    });
 
     if (!result.idempotent) {
       const [ledger, integrity] = await Promise.all([getLedger(), verifyLedger()]);
@@ -982,6 +1235,14 @@ async function handleDealEvidenceSubmission(
       const savedReady = await saveDeal(readyDeal);
       const releasePass = buildReleasePass(savedReady.id, finishedAtMs);
 
+      logJson('info', 'deal.evidence.audited', {
+        dealId: savedReady.id,
+        state: savedReady.state,
+        approved: true,
+        challengeDetected: aiAudit.challengeDetected,
+        confidence: aiAudit.confidence,
+      });
+
       broadcastSseEvent(
         'deal:ready_for_handshake',
         {
@@ -1009,6 +1270,14 @@ async function handleDealEvidenceSubmission(
       patch: { aiAudit },
     });
     const savedRejected = await saveDeal(rejectedDeal);
+
+    logJson('info', 'deal.evidence.audited', {
+      dealId: savedRejected.id,
+      state: savedRejected.state,
+      approved: false,
+      challengeDetected: aiAudit.challengeDetected,
+      confidence: aiAudit.confidence,
+    });
 
     broadcastSseEvent(
       'deal:rejected',
@@ -1257,6 +1526,15 @@ async function handleVerifyAndBurnHmacPass(
 
       const [ledger, integrity] = await Promise.all([getLedger(), verifyLedger()]);
 
+      logJson('info', 'deal.handshake.fulfilled', {
+        dealId: savedDeal.id,
+        state: savedDeal.state,
+        method: verificationMethod,
+        matchedWindow: verification.matchedWindow ?? null,
+        amountCents: savedDeal.amountCents,
+        ledgerValid: integrity.valid,
+      });
+
       broadcastSseEvent(
         'deal:fulfilled',
         {
@@ -1361,6 +1639,14 @@ async function handleLedgerTamperTest(
     });
     const entries = await getLedger();
 
+    logJson('warn', 'ledger.tampered', {
+      tamperedIndex: tamperResult.tamperedIndex,
+      dealId: tamperResult.dealId,
+      deltaCents,
+      valid: tamperResult.integrityReport.valid,
+      brokenAtIndex: tamperResult.integrityReport.brokenAtIndex,
+    });
+
     broadcastSseEvent('ledger:tampered', {
       tamperResult,
       entries,
@@ -1397,6 +1683,12 @@ async function handleLedgerReset(
   try {
     const { db, integrity } = await resetSeed();
     const sortedDeals = sortDealsNewestFirst(db.deals);
+
+    logJson('info', 'ledger.restored', {
+      totalDeals: sortedDeals.length,
+      totalEntries: db.ledger.length,
+      valid: integrity.valid,
+    });
 
     broadcastSseEvent('ledger:restored', {
       deals: sortedDeals,
@@ -1440,24 +1732,38 @@ app.use('/api/*', (req: Request, res: Response) => {
 });
 
 // ============================================================================
-// MANEJADOR CENTRALIZADO DE ERRORES TIPADOS
+// MANEJADOR GLOBAL DE ERRORES TIPADOS (CERO STACK TRACES EN PRODUCCIÓN)
 // ============================================================================
-app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   if (res.headersSent) {
     return;
   }
 
+  const isProduction = (process.env.NODE_ENV ?? '').trim() === 'production';
+  const requestMeta = {
+    method: req.method,
+    path: req.originalUrl,
+  };
+
   if (err instanceof PeyGatewayError) {
+    logJson(err.statusCode >= 500 ? 'error' : 'warn', 'http.error', {
+      ...requestMeta,
+      statusCode: err.statusCode,
+      errorCode: err.code,
+      message: redactSensitiveString(err.message),
+      upstreamStatus: err.upstreamStatus,
+    });
+
     const errorResponse: Record<string, unknown> = {
       code: err.code,
       error: err.code,
-      message: err.message,
+      message: redactSensitiveString(err.message),
       details: err.details,
     };
     if (err.upstreamStatus !== undefined) {
       errorResponse.upstreamStatus = err.upstreamStatus;
     }
-    if (err.upstreamBody !== undefined) {
+    if (!isProduction && err.upstreamBody !== undefined) {
       errorResponse.upstreamBody = err.upstreamBody;
     }
     res.status(err.statusCode).json(errorResponse);
@@ -1465,6 +1771,13 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   }
 
   if (err instanceof GeminiOrchestratorError) {
+    logJson(err.statusCode >= 500 ? 'error' : 'warn', 'http.error', {
+      ...requestMeta,
+      statusCode: err.statusCode,
+      errorCode: err.code,
+      message: redactSensitiveString(err.message),
+    });
+
     res.status(err.statusCode).json({
       code: err.code,
       error: err.message,
@@ -1475,6 +1788,14 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   }
 
   if (err instanceof InvalidStateTransitionError) {
+    logJson('warn', 'http.error', {
+      ...requestMeta,
+      statusCode: 409,
+      errorCode: err.code,
+      fromState: err.fromState,
+      toState: err.toState,
+    });
+
     res.status(409).json({
       error: err.code,
       message: err.message,
@@ -1485,6 +1806,14 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   }
 
   if (err instanceof DealExpiredError) {
+    logJson('warn', 'http.error', {
+      ...requestMeta,
+      statusCode: 409,
+      errorCode: err.code,
+      dealId: err.dealId,
+      expiresAt: err.expiresAt,
+    });
+
     res.status(409).json({
       error: err.code,
       message: err.message,
@@ -1495,6 +1824,13 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   }
 
   if (err instanceof LedgerIntegrityError) {
+    logJson('error', 'http.error', {
+      ...requestMeta,
+      statusCode: 409,
+      errorCode: err.code,
+      brokenAtIndex: err.report.brokenAtIndex,
+    });
+
     res.status(409).json({
       error: err.code,
       message: err.message,
@@ -1504,6 +1840,13 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   }
 
   if (err instanceof LedgerError) {
+    logJson('warn', 'http.error', {
+      ...requestMeta,
+      statusCode: 400,
+      errorCode: err.code,
+      message: err.message,
+    });
+
     res.status(400).json({
       error: err.code,
       message: err.message,
@@ -1511,8 +1854,18 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     return;
   }
 
-  const maybeSyntaxError = err as SyntaxError & { status?: number; type?: string };
-  if (maybeSyntaxError?.type === 'entity.too.large') {
+  const maybeHttpError = err as Error & {
+    status?: number;
+    statusCode?: number;
+    type?: string;
+  };
+  if (maybeHttpError?.type === 'entity.too.large') {
+    logJson('warn', 'http.error', {
+      ...requestMeta,
+      statusCode: 413,
+      errorCode: 'PAYLOAD_TOO_LARGE',
+    });
+
     res.status(413).json({
       error: 'PAYLOAD_TOO_LARGE',
       message: 'El cuerpo JSON excede el límite máximo permitido de 5 MB.',
@@ -1520,7 +1873,13 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     return;
   }
 
-  if (maybeSyntaxError instanceof SyntaxError && maybeSyntaxError.status === 400) {
+  if (maybeHttpError instanceof SyntaxError && maybeHttpError.status === 400) {
+    logJson('warn', 'http.error', {
+      ...requestMeta,
+      statusCode: 400,
+      errorCode: 'INVALID_JSON_BODY',
+    });
+
     res.status(400).json({
       error: 'INVALID_JSON_BODY',
       message: 'El cuerpo de la petición no contiene JSON válido.',
@@ -1528,19 +1887,76 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     return;
   }
 
-  console.error('[PACTUM Server Error]', err);
-  res.status(500).json({
-    error: 'INTERNAL_SERVER_ERROR',
+  const explicitStatus =
+    typeof maybeHttpError?.statusCode === 'number'
+      ? maybeHttpError.statusCode
+      : typeof maybeHttpError?.status === 'number'
+        ? maybeHttpError.status
+        : 500;
+  const statusCode =
+    explicitStatus >= 400 && explicitStatus <= 599 ? explicitStatus : 500;
+
+  logJson('error', 'http.unhandled_error', {
+    ...requestMeta,
+    statusCode,
+    error: formatErrorForLog(err, true),
+  });
+
+  if (isProduction) {
+    res.status(statusCode).json({
+      error: statusCode >= 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_ERROR',
+      message:
+        statusCode >= 500
+          ? 'Error interno procesando la operación en PACTUM.'
+          : 'No fue posible procesar la solicitud.',
+    });
+    return;
+  }
+
+  res.status(statusCode).json({
+    error: statusCode >= 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_ERROR',
     message: 'Error interno procesando la operación en PACTUM.',
+    detail:
+      err instanceof Error
+        ? redactSensitiveString(err.message)
+        : redactSensitiveString(String(err)),
   });
 });
 
 // ============================================================================
-// CICLO DE VIDA DEL SERVIDOR & WORKER EN SEGUNDO PLANO (TTL 300s)
+// CICLO DE VIDA DEL SERVIDOR, VALIDACIÓN FAIL-FAST & GRACEFUL SHUTDOWN
 // ============================================================================
 export async function startServer(
   port: number = Number.parseInt(process.env.PORT ?? '3000', 10) || 3000,
 ): Promise<Server> {
+  let envReport: EnvValidationReport;
+  try {
+    envReport = validateEnvironment(process.env);
+  } catch (err) {
+    if (err instanceof EnvironmentValidationError) {
+      logJson('error', 'env.validation.failed', {
+        nodeEnv: (process.env.NODE_ENV ?? 'development').trim() || 'development',
+        missing: err.missing,
+        invalid: err.invalid,
+      });
+    }
+    throw err;
+  }
+
+  if (envReport.warnings.length > 0) {
+    logJson('warn', 'env.validation.warn', {
+      nodeEnv: envReport.nodeEnv,
+      strict: envReport.strict,
+      warnings: envReport.warnings,
+    });
+  } else {
+    logJson('info', 'env.validation.ok', {
+      nodeEnv: envReport.nodeEnv,
+      strict: envReport.strict,
+    });
+  }
+
+  isShuttingDown = false;
   await ensureDbInitialized();
   await sweepExpiredDeals();
 
@@ -1556,38 +1972,104 @@ export async function startServer(
       activeServer = srv;
       const addr = srv.address() as AddressInfo | null;
       const boundPort = addr?.port ?? port;
-      console.log(
-        `[PACTUM] Programmable Escrow Engine listening on http://localhost:${boundPort} (model=${resolveGeminiModel()}, ttl=${CODI_TTL_SECONDS}s)`,
-      );
+      logJson('info', 'server.started', {
+        port: boundPort,
+        url: `http://localhost:${boundPort}`,
+        nodeEnv: envReport.nodeEnv,
+        geminiModel: resolveGeminiModel(),
+        ttlSeconds: CODI_TTL_SECONDS,
+      });
       resolve(srv);
     });
     srv.on('error', reject);
   });
 }
 
-export async function stopServer(): Promise<void> {
-  if (ttlWorkerTimer) {
-    clearInterval(ttlWorkerTimer);
-    ttlWorkerTimer = null;
+/**
+ * Cierre limpio (graceful shutdown):
+ * 1. Marca el servidor en apagado (rechaza tráfico nuevo con 503).
+ * 2. Detiene el worker de TTL y cierra todas las conexiones SSE activas.
+ * 3. Cierra el servidor HTTP esperando peticiones en vuelo.
+ * 4. Espera cualquier barrido TTL pendiente y drena el mutex de `/storage/db.ts`.
+ */
+export async function stopServer(reason = 'manual'): Promise<void> {
+  if (shutdownPromise) {
+    return shutdownPromise;
   }
 
-  for (const [clientId, client] of sseClients.entries()) {
-    clearInterval(client.heartbeatTimer);
-    if (!client.res.writableEnded) {
-      client.res.end();
+  const startedAtMs = Date.now();
+  isShuttingDown = true;
+
+  shutdownPromise = (async () => {
+    try {
+      logJson('info', 'server.shutdown.start', {
+        reason,
+        activeSseClients: sseClients.size,
+        activeAudits: activeAudits.size,
+      });
+
+      if (ttlWorkerTimer) {
+        clearInterval(ttlWorkerTimer);
+        ttlWorkerTimer = null;
+      }
+
+      let closedSseClients = 0;
+      const shutdownIso = new Date().toISOString();
+      for (const [clientId, client] of sseClients.entries()) {
+        clearInterval(client.heartbeatTimer);
+        if (!client.res.writableEnded && !client.res.destroyed) {
+          try {
+            writeSseFrame(client.res, {
+              type: 'server:shutdown',
+              reason,
+              timestamp: shutdownIso,
+            });
+            client.res.end();
+          } catch {
+            // Ignorar error de socket ya cerrado por el cliente
+          }
+        }
+        sseClients.delete(clientId);
+        closedSseClients += 1;
+      }
+
+      logJson('info', 'server.shutdown.sse_closed', {
+        closedClients: closedSseClients,
+      });
+
+      if (activeServer) {
+        const srv = activeServer;
+        activeServer = null;
+        if (typeof srv.closeIdleConnections === 'function') {
+          srv.closeIdleConnections();
+        }
+        await new Promise<void>((resolve, reject) => {
+          srv.close((err) => (err ? reject(err) : resolve()));
+        });
+      }
+
+      if (ttlSweepPromise) {
+        await ttlSweepPromise.catch(() => undefined);
+      }
+
+      // Garantizar que ninguna escritura atómica en storage/db.ts quede a medias
+      await waitForDbIdle();
+
+      logJson('info', 'server.shutdown.db_drained', {
+        reason,
+      });
+
+      logJson('info', 'server.shutdown.complete', {
+        reason,
+        durationMs: Date.now() - startedAtMs,
+      });
+    } finally {
+      isShuttingDown = false;
+      shutdownPromise = null;
     }
-    sseClients.delete(clientId);
-  }
+  })();
 
-  if (!activeServer) {
-    return;
-  }
-
-  const srv = activeServer;
-  activeServer = null;
-  await new Promise<void>((resolve, reject) => {
-    srv.close((err) => (err ? reject(err) : resolve()));
-  });
+  return shutdownPromise;
 }
 
 const isDirectExecution =
@@ -1596,16 +2078,52 @@ const isDirectExecution =
 
 if (isDirectExecution) {
   startServer().catch((err) => {
-    console.error('[PACTUM] Fatal startup error:', err);
+    logJson('error', 'server.startup.fatal', {
+      error: formatErrorForLog(err, true),
+    });
     process.exit(1);
   });
 
-  const handleSignal = () => {
-    stopServer()
-      .catch(() => undefined)
-      .finally(() => process.exit(0));
+  const handleSignal = (signal: NodeJS.Signals): void => {
+    const forceExitTimer = setTimeout(() => {
+      logJson('error', 'server.shutdown.timeout', {
+        signal,
+        timeoutMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS,
+      });
+      process.exit(1);
+    }, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
+    forceExitTimer.unref();
+
+    stopServer(signal)
+      .then(() => {
+        clearTimeout(forceExitTimer);
+        process.exit(0);
+      })
+      .catch((err) => {
+        clearTimeout(forceExitTimer);
+        logJson('error', 'server.shutdown.error', {
+          signal,
+          error: formatErrorForLog(err, true),
+        });
+        process.exit(1);
+      });
   };
 
-  process.on('SIGINT', handleSignal);
-  process.on('SIGTERM', handleSignal);
+  process.on('SIGINT', () => handleSignal('SIGINT'));
+  process.on('SIGTERM', () => handleSignal('SIGTERM'));
+
+  process.on('unhandledRejection', (reason) => {
+    logJson('error', 'process.unhandled_rejection', {
+      error: formatErrorForLog(reason, true),
+    });
+  });
+
+  process.on('uncaughtException', (err) => {
+    logJson('error', 'process.uncaught_exception', {
+      error: formatErrorForLog(err, true),
+    });
+    stopServer('uncaughtException')
+      .catch(() => undefined)
+      .finally(() => process.exit(1));
+  });
 }

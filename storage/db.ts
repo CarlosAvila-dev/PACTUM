@@ -34,9 +34,21 @@ class AsyncMutex {
       release();
     }
   }
+
+  public async waitUntilIdle(): Promise<void> {
+    await this.runExclusive(() => undefined);
+  }
 }
 
 const dbMutex = new AsyncMutex();
+
+/**
+ * Espera a que todas las operaciones encoladas en el mutex de `/storage/db.json`
+ * concluyan de forma atómica antes de finalizar el proceso (graceful shutdown).
+ */
+export async function waitForDbIdle(): Promise<void> {
+  await dbMutex.waitUntilIdle();
+}
 
 export function getDbFilePath(): string {
   if (process.env.PACTUM_DB_PATH && process.env.PACTUM_DB_PATH.trim().length > 0) {
