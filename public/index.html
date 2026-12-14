@@ -315,12 +315,37 @@
                 <p id="emitter-audit-reasoning" class="body-copy-sm">—</p>
               </div>
 
+              <!-- Doble Candado (READY_FOR_HANDSHAKE): NIP de 6 dígitos del Cliente + escáner QR -->
+              <div id="emitter-handshake-box" class="handshake-nip-card" hidden>
+                <div class="handshake-nip-top">
+                  <span class="overline verified-overline">NIP de conformidad (6 dígitos)</span>
+                  <span id="emitter-handshake-countdown" class="mono-num overline">30s</span>
+                </div>
+                <div id="emitter-handshake-nip" class="amount-figure mono-num handshake-nip-value">000 000</div>
+                <p class="body-copy-sm">
+                  Díctaselo al proveedor o escanea su QR rotativo HMAC-SHA256 para liberar los fondos en custodia.
+                </p>
+                <button type="button" id="btn-scan-provider-qr" class="btn-primary btn-full">
+                  Escanear / Validar QR del Proveedor
+                </button>
+              </div>
+
+              <!-- Sello estático final (FULFILLED / pase quemado) -->
+              <div id="emitter-fulfilled-seal" class="sealed-banner" hidden role="status" aria-live="polite">
+                <span class="burned-seal-title">ENTREGA CONFIRMADA Y SELLADA</span>
+                <span id="emitter-sealed-folio" class="mono-num burned-seal-meta">FOLIO · —</span>
+                <span id="emitter-sealed-timestamp" class="mono-num burned-seal-meta">—</span>
+              </div>
+
               <div class="custody-footer-actions">
                 <button type="button" id="btn-focus-provider" class="btn-secondary btn-compact">
                   Ir al Panel Receptor [3]
                 </button>
                 <button type="button" id="btn-view-certificate" class="btn-primary btn-compact" hidden>
-                  Abrir Acta Foliada Oficial
+                  Ver Acta Foliada
+                </button>
+                <button type="button" id="btn-emitter-new-deal" class="btn-secondary btn-compact" hidden>
+                  + Iniciar Nueva Petición
                 </button>
               </div>
             </div>
@@ -516,7 +541,7 @@
                     <div class="qr-frame qr-frame--hmac">
                       <canvas id="release-qr-canvas" width="148" height="148" aria-label="QR HMAC-SHA256 rotativo de liberación"></canvas>
                       <div id="release-burned-seal" class="burned-seal" hidden role="status" aria-live="polite">
-                        <span class="burned-seal-title">PASE QUEMADO Y SELLADO</span>
+                        <span class="burned-seal-title">ENTREGA CONFIRMADA Y SELLADA</span>
                         <span id="release-burned-folio" class="mono-num burned-seal-meta">FOLIO · —</span>
                         <span id="release-burned-timestamp" class="mono-num burned-seal-meta">—</span>
                       </div>
@@ -555,11 +580,41 @@
 
                   <div class="release-actions-row">
                     <button type="button" id="btn-open-acta-provider" class="btn-primary btn-compact">
-                      Acta Foliada
+                      Ver Acta Foliada
                     </button>
                     <button type="button" id="btn-verify-burn-token" class="btn-secondary btn-compact" title="Validar y quemar el token HMAC actual contra cryptoGuard">
                       Quemar / Validar Pase
                     </button>
+                    <button type="button" id="btn-provider-next-deal" class="btn-secondary btn-compact" hidden>
+                      Aceptar / Esperar Siguiente Pedido
+                    </button>
+                  </div>
+
+                  <!-- Confirmación por NIP de 6 dígitos (READY_FOR_HANDSHAKE) -->
+                  <form id="provider-nip-form" class="nip-confirm-form" hidden>
+                    <label for="provider-nip-input" class="field-label">Ingresar NIP del Cliente</label>
+                    <div class="nip-input-row">
+                      <input
+                        id="provider-nip-input"
+                        type="text"
+                        inputmode="numeric"
+                        maxlength="6"
+                        pattern="[0-9]{6}"
+                        autocomplete="one-time-code"
+                        class="input-control mono-num"
+                        placeholder="000000"
+                        required
+                      >
+                      <button type="submit" id="btn-confirm-nip" class="btn-primary btn-compact">
+                        Confirmar Entrega con NIP
+                      </button>
+                    </div>
+                  </form>
+
+                  <!-- Selector rápido de otros pedidos activos tras cerrar entrega -->
+                  <div id="provider-active-orders-box" class="provider-next-box" hidden>
+                    <label for="provider-active-deal-select" class="overline">Otros tratos activos</label>
+                    <select id="provider-active-deal-select" class="deal-select"></select>
                   </div>
                 </div>
               </div>
@@ -792,6 +847,36 @@
       <div class="modal-actions-bar">
         <button type="button" id="btn-switch-to-provider" class="btn-primary btn-compact">
           Ir a Vista Receptor Aquí [3]
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =====================================================================
+       MODAL 3: ESCÁNER / VALIDADOR QR DEL PROVEEDOR (Doble Candado)
+       ===================================================================== -->
+  <div id="qr-scanner-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="qr-scanner-title" hidden>
+    <div class="modal-card handoff-modal-card glass-panel">
+      <div class="modal-top-bar">
+        <span class="overline">Doble candado HMAC-SHA256</span>
+        <button type="button" id="btn-close-qr-scanner" class="btn-ghost btn-compact" aria-label="Cerrar escáner QR">
+          Cerrar ✕
+        </button>
+      </div>
+      <h2 id="qr-scanner-title" class="section-heading">Escanear / Validar QR del Proveedor</h2>
+      <p id="qr-scanner-status" class="body-copy-sm">
+        Apunta la cámara al QR rotativo del Proveedor o pega su payload JSON para validar contra el servidor.
+      </p>
+      <div id="qr-scanner-video-wrap" class="webcam-frame" hidden>
+        <video id="qr-scanner-video" class="qr-scanner-video" autoplay playsinline muted></video>
+      </div>
+      <div class="field-group">
+        <label for="qr-scanner-payload-input" class="field-label">Payload QR del Proveedor</label>
+        <textarea id="qr-scanner-payload-input" rows="3" class="input-control mono-num" spellcheck="false" placeholder='{"protocol":"PACTUM_RELEASE_V1",...}'></textarea>
+      </div>
+      <div class="modal-actions-bar">
+        <button type="button" id="btn-validate-qr-payload" class="btn-primary btn-compact">
+          Validar QR y Sellar Entrega
         </button>
       </div>
     </div>

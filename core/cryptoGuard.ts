@@ -397,6 +397,83 @@ export function verifyRotatingHmacToken(
 }
 
 /**
+ * Deriva el NIP numérico de 6 dígitos sincronizado con un token HMAC-SHA256 de 30s.
+ */
+export function deriveNipFromHmacToken(token: string): string {
+  const cleanHex = token.replace(/[^0-9a-fA-F]/g, '').padEnd(8, '0');
+  return String(Number.parseInt(cleanHex.slice(0, 8), 16) % 1_000_000).padStart(6, '0');
+}
+
+/**
+ * Valida un NIP numérico de 6 dígitos contra las ventanas HMAC-SHA256 T y T-1
+ * usando `crypto.timingSafeEqual` y quema del token asociado anti-replay.
+ */
+export function verifyRotatingHmacPin(
+  dealId: string,
+  pin: string,
+  options: VerifyHmacTokenOptions = {},
+): HmacTokenVerificationResult {
+  const normalizedDealId = dealId.trim();
+  if (!normalizedDealId) {
+    return { valid: false, dealId: '', reason: 'DEAL_ID_MISSING' };
+  }
+
+  const cleanPin = pin.replace(/[\s-]+/g, '').trim();
+  if (!/^\d{6}$/.test(cleanPin)) {
+    return { valid: false, dealId: normalizedDealId, reason: 'TOKEN_MISSING' };
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  const windowSeconds = options.windowSeconds ?? HMAC_WINDOW_SECONDS;
+  const currentWindow = getHmacWindowIndex(nowMs, windowSeconds);
+  const secret = resolveHmacSecret(options.secret);
+  const shouldConsume = options.consume ?? true;
+
+  pruneExpiredBurnedTokens(currentWindow);
+
+  const expectedCurrentToken = computeHmacForWindow(normalizedDealId, currentWindow, secret);
+  const expectedPreviousToken = computeHmacForWindow(normalizedDealId, currentWindow - 1, secret);
+  const expectedCurrentPin = deriveNipFromHmacToken(expectedCurrentToken);
+  const expectedPreviousPin = deriveNipFromHmacToken(expectedPreviousToken);
+
+  const matchesCurrent = safeEqualStrings(cleanPin, expectedCurrentPin);
+  const matchesPrevious = safeEqualStrings(cleanPin, expectedPreviousPin);
+
+  if (!matchesCurrent && !matchesPrevious) {
+    return {
+      valid: false,
+      dealId: normalizedDealId,
+      reason: 'TOKEN_EXPIRED_OR_INVALID',
+    };
+  }
+
+  const matchedWindow: 'T' | 'T-1' = matchesCurrent ? 'T' : 'T-1';
+  const matchedWindowIndex = matchesCurrent ? currentWindow : currentWindow - 1;
+  const matchedToken = matchesCurrent ? expectedCurrentToken : expectedPreviousToken;
+  const burnKey = getBurnKey(normalizedDealId, matchedToken);
+
+  if (burnedHmacTokens.has(burnKey)) {
+    return {
+      valid: false,
+      dealId: normalizedDealId,
+      reason: 'TOKEN_ALREADY_USED',
+    };
+  }
+
+  if (shouldConsume) {
+    burnedHmacTokens.set(burnKey, matchedWindowIndex + 2);
+  }
+
+  return {
+    valid: true,
+    dealId: normalizedDealId,
+    matchedWindow,
+    windowIndex: matchedWindowIndex,
+    consumed: shouldConsume,
+  };
+}
+
+/**
  * Quema manualmente un token HMAC para impedir cualquier uso posterior.
  */
 export function burnHmacToken(

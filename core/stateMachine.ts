@@ -7,6 +7,8 @@ export const DEAL_STATES: readonly DealState[] = Object.freeze([
   'AWAITING_CODI',
   'FUNDS_LOCKED',
   'EVIDENCE_SUBMITTED',
+  'READY_FOR_HANDSHAKE',
+  'FULFILLED',
   'VERIFIED_RELEASED',
   'REJECTED',
   'EXPIRED',
@@ -14,20 +16,28 @@ export const DEAL_STATES: readonly DealState[] = Object.freeze([
 
 /**
  * Grafo estricto de transiciones permitidas:
- * DRAFT -> AWAITING_CODI -> FUNDS_LOCKED -> EVIDENCE_SUBMITTED -> VERIFIED_RELEASED | REJECTED | EXPIRED
- * (También permite vencimiento por TTL hacia EXPIRED desde AWAITING_CODI, FUNDS_LOCKED y EVIDENCE_SUBMITTED)
+ * DRAFT -> AWAITING_CODI -> FUNDS_LOCKED -> EVIDENCE_SUBMITTED -> READY_FOR_HANDSHAKE -> FULFILLED
+ * (Mantiene VERIFIED_RELEASED como estado terminal legado para registros históricos seeded.)
  */
 export const VALID_TRANSITIONS: Readonly<Record<DealState, readonly DealState[]>> = Object.freeze({
   DRAFT: Object.freeze(['AWAITING_CODI'] as const),
   AWAITING_CODI: Object.freeze(['FUNDS_LOCKED', 'EXPIRED'] as const),
   FUNDS_LOCKED: Object.freeze(['EVIDENCE_SUBMITTED', 'EXPIRED'] as const),
-  EVIDENCE_SUBMITTED: Object.freeze(['VERIFIED_RELEASED', 'REJECTED', 'EXPIRED'] as const),
+  EVIDENCE_SUBMITTED: Object.freeze([
+    'READY_FOR_HANDSHAKE',
+    'VERIFIED_RELEASED',
+    'REJECTED',
+    'EXPIRED',
+  ] as const),
+  READY_FOR_HANDSHAKE: Object.freeze(['FULFILLED', 'VERIFIED_RELEASED', 'EXPIRED'] as const),
+  FULFILLED: Object.freeze([] as const),
   VERIFIED_RELEASED: Object.freeze([] as const),
   REJECTED: Object.freeze([] as const),
   EXPIRED: Object.freeze([] as const),
 });
 
 export const TERMINAL_STATES: ReadonlySet<DealState> = new Set<DealState>([
+  'FULFILLED',
   'VERIFIED_RELEASED',
   'REJECTED',
   'EXPIRED',
@@ -169,8 +179,13 @@ export function transitionDeal(
     nextDeal.expiresAt = computeExpiresAt(nowMs, options.ttlSeconds);
   }
 
-  // Seguridad de liberación: nunca liberar si una auditoría IA reprobó o no detectó el código reto
-  if (nextState === 'VERIFIED_RELEASED' && nextDeal.aiAudit) {
+  // Seguridad de liberación: nunca avanzar al handshake ni liberar si la auditoría IA reprobó o no detectó el código reto
+  if (
+    (nextState === 'READY_FOR_HANDSHAKE' ||
+      nextState === 'FULFILLED' ||
+      nextState === 'VERIFIED_RELEASED') &&
+    nextDeal.aiAudit
+  ) {
     if (!nextDeal.aiAudit.approved || !nextDeal.aiAudit.challengeDetected) {
       throw new InvalidStateTransitionError(
         deal.state,

@@ -14,8 +14,10 @@ import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 
 import {
+  deriveNipFromHmacToken,
   generateChallengeCode,
   generateRotatingHmacToken,
+  verifyRotatingHmacPin,
   verifyRotatingHmacToken,
 } from './core/cryptoGuard';
 import {
@@ -30,6 +32,7 @@ import {
   verifyLedger,
 } from './core/ledger';
 import {
+  computeExpiresAt,
   DealExpiredError,
   InvalidStateTransitionError,
   isDealExpired,
@@ -93,8 +96,7 @@ let ttlSweepInFlight = false;
  */
 function buildReleasePass(dealId: string, nowMs: number = Date.now()): ReleasePassPayload {
   const rotating = generateRotatingHmacToken(dealId, { nowMs });
-  const cleanHex = rotating.token.replace(/[^0-9a-fA-F]/g, '').padEnd(8, '0');
-  const sixDigits = String(Number.parseInt(cleanHex.slice(0, 8), 16) % 1_000_000).padStart(6, '0');
+  const sixDigits = deriveNipFromHmacToken(rotating.token);
   const numericCode = `${sixDigits.slice(0, 3)} ${sixDigits.slice(3)}`;
 
   const qrPayload = JSON.stringify({
@@ -503,7 +505,8 @@ app.get('/api/deals/:id', async (req: Request, res: Response, next: NextFunction
 
     const dealLedger = await getLedgerByDealId(deal.id);
     const releasePass =
-      deal.state === 'VERIFIED_RELEASED' && !deal.passBurned
+      (deal.state === 'READY_FOR_HANDSHAKE' || deal.state === 'VERIFIED_RELEASED') &&
+      !deal.passBurned
         ? buildReleasePass(deal.id)
         : undefined;
 
@@ -968,44 +971,34 @@ async function handleDealEvidenceSubmission(
     const finishedAtMs = Date.now();
 
     if (aiAudit.approved && aiAudit.challengeDetected) {
-      // 3A. Liquidación contable de doble partida: CUSTODIA_ESCROW -> PROVEEDOR_LIBERADO
-      const ledgerRelease = await recordFundsReleased({
-        dealId: submittedDeal.id,
-        amountCents: submittedDeal.amountCents,
-        requestId: `release-${submittedDeal.id}`,
-        timestamp: new Date(finishedAtMs).toISOString(),
-      });
-
-      const releasedDeal = transitionDeal(submittedDeal, 'VERIFIED_RELEASED', {
+      // 3A. Doble candado: dejar fondos aún en CUSTODIA_ESCROW y habilitar READY_FOR_HANDSHAKE
+      const readyDeal = transitionDeal(submittedDeal, 'READY_FOR_HANDSHAKE', {
         now: finishedAtMs,
-        patch: { aiAudit },
+        patch: {
+          aiAudit,
+          expiresAt: computeExpiresAt(finishedAtMs, CODI_TTL_SECONDS),
+        },
       });
-      const savedReleased = await saveDeal(releasedDeal);
-      const releasePass = buildReleasePass(savedReleased.id, finishedAtMs);
-      const [ledger, integrity] = await Promise.all([getLedger(), verifyLedger()]);
+      const savedReady = await saveDeal(readyDeal);
+      const releasePass = buildReleasePass(savedReady.id, finishedAtMs);
 
       broadcastSseEvent(
-        'deal:released',
+        'deal:ready_for_handshake',
         {
-          deal: savedReleased,
-          dealId: savedReleased.id,
+          deal: savedReady,
+          dealId: savedReady.id,
           aiAudit,
           releasePass,
-          ledgerEntry: ledgerRelease.entry,
-          ledger,
-          integrity,
-          balances: integrity.balances,
         },
-        savedReleased.id,
+        savedReady.id,
       );
 
       res.status(200).json({
         approved: true,
-        deal: savedReleased,
+        state: savedReady.state,
+        deal: savedReady,
         aiAudit,
         releasePass,
-        ledgerEntry: ledgerRelease.entry,
-        balances: ledgerRelease.balances,
       });
       return;
     }
@@ -1080,20 +1073,20 @@ async function handleGetDealHmacPass(
       return;
     }
 
-    if (deal.state !== 'VERIFIED_RELEASED') {
-      res.status(409).json({
-        error: 'DEAL_NOT_RELEASED',
-        message: `El pase HMAC rotativo solo se emite para tratos en estado VERIFIED_RELEASED (actual: ${deal.state}).`,
-      });
-      return;
-    }
-
-    if (deal.passBurned === true) {
+    if (deal.passBurned === true || deal.state === 'FULFILLED') {
       res.status(409).json({
         error: 'TOKEN_ALREADY_BURNED',
         message: 'El pase de liberación ya fue quemado y validado.',
         passBurned: true,
         burnedAt: deal.burnedAt,
+      });
+      return;
+    }
+
+    if (deal.state !== 'READY_FOR_HANDSHAKE' && deal.state !== 'VERIFIED_RELEASED') {
+      res.status(409).json({
+        error: 'DEAL_NOT_RELEASED',
+        message: `El pase HMAC rotativo solo se emite en READY_FOR_HANDSHAKE o VERIFIED_RELEASED (actual: ${deal.state}).`,
       });
       return;
     }
@@ -1131,15 +1124,7 @@ async function handleVerifyAndBurnHmacPass(
       return;
     }
 
-    if (deal.state !== 'VERIFIED_RELEASED') {
-      res.status(409).json({
-        error: 'DEAL_NOT_RELEASED',
-        message: 'Solo pueden validarse tokens HMAC de tratos liberados.',
-      });
-      return;
-    }
-
-    if (deal.passBurned === true) {
+    if (deal.passBurned === true || deal.state === 'FULFILLED') {
       res.status(409).json({
         valid: false,
         dealId: deal.id,
@@ -1152,9 +1137,65 @@ async function handleVerifyAndBurnHmacPass(
       return;
     }
 
-    const token = typeof req.body?.token === 'string' ? req.body.token : '';
+    if (deal.state !== 'READY_FOR_HANDSHAKE' && deal.state !== 'VERIFIED_RELEASED') {
+      res.status(409).json({
+        error: 'DEAL_NOT_READY_FOR_HANDSHAKE',
+        message: `Solo pueden validarse entregas en estado READY_FOR_HANDSHAKE o VERIFIED_RELEASED (actual: ${deal.state}).`,
+      });
+      return;
+    }
+
+    const rawQrPayload = typeof req.body?.qrPayload === 'string' ? req.body.qrPayload.trim() : '';
+    const rawPin =
+      typeof req.body?.pin === 'string'
+        ? req.body.pin.trim()
+        : typeof req.body?.nip === 'string'
+          ? req.body.nip.trim()
+          : typeof req.body?.code === 'string'
+            ? req.body.code.trim()
+            : '';
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+
+    let extractedToken = rawToken;
+    let verificationMethod: 'QR' | 'NIP' | 'TOKEN' = rawPin ? 'NIP' : 'TOKEN';
+
+    if (rawQrPayload) {
+      verificationMethod = 'QR';
+      try {
+        const parsedQr = JSON.parse(rawQrPayload) as Record<string, unknown>;
+        if (
+          typeof parsedQr.dealId === 'string' &&
+          parsedQr.dealId.trim().length > 0 &&
+          parsedQr.dealId.trim() !== deal.id
+        ) {
+          res.status(401).json({
+            valid: false,
+            dealId: deal.id,
+            reason: 'TOKEN_DEAL_MISMATCH',
+            error: 'TOKEN_DEAL_MISMATCH',
+            message: 'El código QR no corresponde a este trato.',
+          });
+          return;
+        }
+        if (typeof parsedQr.hmac === 'string' && parsedQr.hmac.trim().length > 0) {
+          extractedToken = parsedQr.hmac.trim();
+        } else if (typeof parsedQr.token === 'string' && parsedQr.token.trim().length > 0) {
+          extractedToken = parsedQr.token.trim();
+        } else {
+          extractedToken = '';
+        }
+      } catch {
+        // Si no es JSON, tratar como token HMAC crudo
+        extractedToken = rawQrPayload;
+      }
+    }
+
     const consume = req.body?.consume !== false;
-    const verification = verifyRotatingHmacToken(deal.id, token, { consume });
+    const verification = rawQrPayload
+      ? verifyRotatingHmacToken(deal.id, extractedToken, { consume })
+      : rawPin
+        ? verifyRotatingHmacPin(deal.id, rawPin, { consume })
+        : verifyRotatingHmacToken(deal.id, extractedToken, { consume });
 
     if (!verification.valid) {
       // Para la ruta de UI (/verify-token) devolvemos 200 con valid:false para mostrar el dictamen estructurado;
@@ -1167,40 +1208,67 @@ async function handleVerifyAndBurnHmacPass(
           : 401;
       res.status(status).json({
         ...verification,
+        method: verificationMethod,
         error: verification.reason ?? 'TOKEN_INVALID',
-        message: `Token rechazado: ${verification.reason ?? 'TOKEN_INVALID'}`,
+        message: `Credencial rechazada: ${verification.reason ?? 'TOKEN_INVALID'}`,
         verification,
       });
       return;
     }
 
     if (consume) {
-      const burnedAt = new Date().toISOString();
+      const burnedAtMs = Date.now();
+      const burnedAt = new Date(burnedAtMs).toISOString();
+
+      let releaseLedgerEntry = undefined;
+      if (deal.state === 'READY_FOR_HANDSHAKE') {
+        const releaseLedger = await recordFundsReleased({
+          dealId: deal.id,
+          amountCents: deal.amountCents,
+          requestId: `release-${deal.id}`,
+          timestamp: burnedAt,
+        });
+        releaseLedgerEntry = releaseLedger.entry;
+      }
+
       const burnLedger = await recordPassBurned({
         dealId: deal.id,
         requestId: `burn-${deal.id}`,
         timestamp: burnedAt,
       });
 
-      const burnedDeal: Deal = {
-        ...deal,
-        passBurned: true,
-        burnedAt,
-        updatedAt: burnedAt,
-      };
-      const savedDeal = await saveDeal(burnedDeal);
+      const savedDeal =
+        deal.state === 'READY_FOR_HANDSHAKE'
+          ? await saveDeal(
+              transitionDeal(deal, 'FULFILLED', {
+                now: burnedAtMs,
+                patch: {
+                  passBurned: true,
+                  burnedAt,
+                },
+              }),
+            )
+          : await saveDeal({
+              ...deal,
+              passBurned: true,
+              burnedAt,
+              updatedAt: burnedAt,
+            });
+
       const [ledger, integrity] = await Promise.all([getLedger(), verifyLedger()]);
 
       broadcastSseEvent(
-        'hmac:burned',
+        'deal:fulfilled',
         {
           deal: savedDeal,
           dealId: savedDeal.id,
           passBurned: true,
           burnedAt,
+          method: verificationMethod,
           matchedWindow: verification.matchedWindow,
           consumed: verification.consumed,
           ledgerEntry: burnLedger.entry,
+          releaseLedgerEntry,
           ledger,
           integrity,
           balances: integrity.balances,
@@ -1210,11 +1278,13 @@ async function handleVerifyAndBurnHmacPass(
 
       res.status(200).json({
         ...verification,
+        method: verificationMethod,
         verification,
         passBurned: true,
         burnedAt,
         deal: savedDeal,
         ledgerEntry: burnLedger.entry,
+        releaseLedgerEntry,
         ledger,
         integrity,
         balances: integrity.balances,
@@ -1224,6 +1294,7 @@ async function handleVerifyAndBurnHmacPass(
 
     res.status(200).json({
       ...verification,
+      method: verificationMethod,
       verification,
     });
   } catch (err) {

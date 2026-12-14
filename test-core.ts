@@ -4,11 +4,13 @@ import path from 'node:path';
 import {
   clearBurnedHmacTokens,
   computeLedgerEntryHash,
+  deriveNipFromHmacToken,
   generateChallengeCode,
   generateRotatingHmacToken,
   GENESIS_PREV_HASH,
   isValidChallengeCode,
   signStandardWebhook,
+  verifyRotatingHmacPin,
   verifyRotatingHmacToken,
   verifyStandardWebhook,
 } from './core/cryptoGuard';
@@ -671,6 +673,67 @@ test('CryptoGuard: tokens HMAC-SHA256 rotativos (30s) con ventana T / T-1, expir
   });
   assert.equal(afterFinalUse.valid, false);
   assert.equal(afterFinalUse.reason, 'TOKEN_ALREADY_USED');
+});
+
+test('DoubleLock: READY_FOR_HANDSHAKE -> FULFILLED y validación de NIP 6 dígitos (T / T-1 + anti-replay)', () => {
+  clearBurnedHmacTokens();
+  const t0 = Date.parse('2026-04-01T12:00:00.000Z');
+  const submitted = transitionDeal(
+    transitionDeal(
+      transitionDeal(buildSampleDeal({ id: 'deal-dbl-lock' }), 'AWAITING_CODI', { now: t0 }),
+      'FUNDS_LOCKED',
+      { now: t0 },
+    ),
+    'EVIDENCE_SUBMITTED',
+    { now: t0 + 5_000, patch: { evidenceImageBase64: 'data:image/jpeg;base64,AAAA' } },
+  );
+
+  const ready = transitionDeal(submitted, 'READY_FOR_HANDSHAKE', {
+    now: t0 + 8_000,
+    patch: {
+      aiAudit: {
+        approved: true,
+        confidence: 0.96,
+        challengeDetected: true,
+        reasoning: 'OK',
+      },
+    },
+  });
+  assert.equal(ready.state, 'READY_FOR_HANDSHAKE');
+
+  const fulfilled = transitionDeal(ready, 'FULFILLED', {
+    now: t0 + 15_000,
+    patch: { passBurned: true, burnedAt: new Date(t0 + 15_000).toISOString() },
+  });
+  assert.equal(fulfilled.state, 'FULFILLED');
+  assert.equal(canTransition('FULFILLED', 'READY_FOR_HANDSHAKE'), false);
+
+  const secret = 'test-nip-hmac-secret-2026';
+  const windowTStartMs = 1_750_000_020_000 - (1_750_000_020_000 % 30_000);
+  const tokT = generateRotatingHmacToken('deal-nip-1', { secret, nowMs: windowTStartMs + 2_000 });
+  const pinT = deriveNipFromHmacToken(tokT.token);
+
+  assert.equal(
+    verifyRotatingHmacPin('deal-nip-1', '000000' === pinT ? '111111' : '000000', {
+      secret,
+      nowMs: windowTStartMs + 5_000,
+    }).valid,
+    false,
+  );
+
+  const okT1 = verifyRotatingHmacPin('deal-nip-1', `${pinT.slice(0, 3)} ${pinT.slice(3)}`, {
+    secret,
+    nowMs: windowTStartMs + 35_000,
+  });
+  assert.equal(okT1.valid, true);
+  assert.equal(okT1.matchedWindow, 'T-1');
+
+  const replayPin = verifyRotatingHmacPin('deal-nip-1', pinT, {
+    secret,
+    nowMs: windowTStartMs + 36_000,
+  });
+  assert.equal(replayPin.valid, false);
+  assert.equal(replayPin.reason, 'TOKEN_ALREADY_USED');
 });
 
 // ============================================================================

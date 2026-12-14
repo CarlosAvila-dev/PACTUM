@@ -36,6 +36,8 @@
     isIssuingCodi: false,
     isAuditingEvidence: false,
     isBurningPass: false,
+    isConfirmingNip: false,
+    isValidatingQr: false,
     webcamStream: null,
     rotatingPass: null, // { dealId, token, numericCode, windowIndex, qrPayload }
     lastFetchedHmacKey: '',
@@ -109,8 +111,16 @@
     emitterAuditBadge: $('emitter-audit-badge'),
     emitterAuditConfidence: $('emitter-audit-confidence'),
     emitterAuditReasoning: $('emitter-audit-reasoning'),
+    emitterHandshakeBox: $('emitter-handshake-box'),
+    emitterHandshakeNip: $('emitter-handshake-nip'),
+    emitterHandshakeCountdown: $('emitter-handshake-countdown'),
+    btnScanProviderQr: $('btn-scan-provider-qr'),
+    emitterFulfilledSeal: $('emitter-fulfilled-seal'),
+    emitterSealedFolio: $('emitter-sealed-folio'),
+    emitterSealedTimestamp: $('emitter-sealed-timestamp'),
     btnFocusProvider: $('btn-focus-provider'),
     btnViewCertificate: $('btn-view-certificate'),
+    btnEmitterNewDeal: $('btn-emitter-new-deal'),
 
     // Receptor
     providerTtlClock: $('provider-ttl-clock'),
@@ -166,6 +176,20 @@
     providerAuditReasoning: $('provider-audit-reasoning'),
     btnOpenActaProvider: $('btn-open-acta-provider'),
     btnVerifyBurnToken: $('btn-verify-burn-token'),
+    btnProviderNextDeal: $('btn-provider-next-deal'),
+    providerNipForm: $('provider-nip-form'),
+    providerNipInput: $('provider-nip-input'),
+    btnConfirmNip: $('btn-confirm-nip'),
+    providerActiveOrdersBox: $('provider-active-orders-box'),
+    providerActiveDealSelect: $('provider-active-deal-select'),
+
+    qrScannerModal: $('qr-scanner-modal'),
+    btnCloseQrScanner: $('btn-close-qr-scanner'),
+    qrScannerStatus: $('qr-scanner-status'),
+    qrScannerVideoWrap: $('qr-scanner-video-wrap'),
+    qrScannerVideo: $('qr-scanner-video'),
+    qrScannerPayloadInput: $('qr-scanner-payload-input'),
+    btnValidateQrPayload: $('btn-validate-qr-payload'),
 
     providerStageExpired: $('provider-stage-expired'),
 
@@ -264,6 +288,8 @@
       AWAITING_CODI: 'AWAITING_CODI · COBRO ACTIVO',
       FUNDS_LOCKED: 'FUNDS_LOCKED · EN CUSTODIA',
       EVIDENCE_SUBMITTED: 'AUDITANDO VISIÓN IA',
+      READY_FOR_HANDSHAKE: 'READY_FOR_HANDSHAKE · DOBLE CANDADO',
+      FULFILLED: 'FULFILLED · ENTREGADO Y SELLADO',
       VERIFIED_RELEASED: 'VERIFIED_RELEASED · LIQUIDADO',
       REJECTED: 'REJECTED · EVIDENCIA RECHAZADA',
       EXPIRED: 'EXPIRED · TTL AGOTADO',
@@ -1019,6 +1045,29 @@
       showToast('Webhook CoDi verificado · Fondos bloqueados en CUSTODIA_ESCROW', 'verified');
     } else if (
       isCurrent &&
+      incomingDeal.state === 'READY_FOR_HANDSHAKE' &&
+      prevState &&
+      prevState !== 'READY_FOR_HANDSHAKE'
+    ) {
+      state.isAuditingEvidence = false;
+      showToast(
+        'Gemini Vision aprobó evidencia · Completa el doble candado con NIP o QR',
+        'verified',
+      );
+    } else if (
+      isCurrent &&
+      incomingDeal.state === 'FULFILLED' &&
+      prevState &&
+      prevState !== 'FULFILLED'
+    ) {
+      state.isAuditingEvidence = false;
+      stopHmacRotation();
+      state.rotatingPass = null;
+      state.lastFetchedHmacKey = '';
+      lastReleaseQrPayload = '';
+      showToast('Entrega confirmada y sellada en ambos paneles', 'verified');
+    } else if (
+      isCurrent &&
       incomingDeal.state === 'VERIFIED_RELEASED' &&
       prevState &&
       prevState !== 'VERIFIED_RELEASED'
@@ -1279,6 +1328,8 @@
         'deal:updated',
         'deal:funded',
         'deal:auditing',
+        'deal:ready_for_handshake',
+        'deal:fulfilled',
         'deal:released',
         'deal:rejected',
         'deal:expired',
@@ -1711,7 +1762,19 @@
     return GENESIS_PREV_HASH;
   }
 
-  function markDealPassBurned(dealId, burnedAt) {
+  function isPassOpenState(deal) {
+    return (
+      deal &&
+      deal.passBurned !== true &&
+      (deal.state === 'READY_FOR_HANDSHAKE' || deal.state === 'VERIFIED_RELEASED')
+    );
+  }
+
+  function isDealSealedState(deal) {
+    return deal && (deal.state === 'FULFILLED' || deal.passBurned === true);
+  }
+
+  function markDealPassBurned(dealId, burnedAt, nextState) {
     if (!dealId) return;
     const effectiveBurnedAt = burnedAt || new Date().toISOString();
     stopHmacRotation();
@@ -1721,8 +1784,12 @@
 
     const idx = state.deals.findIndex((d) => d.id === dealId);
     if (idx >= 0) {
+      const current = state.deals[idx];
+      const resolvedState =
+        nextState || (current.state === 'READY_FOR_HANDSHAKE' ? 'FULFILLED' : current.state);
       state.deals[idx] = {
-        ...state.deals[idx],
+        ...current,
+        state: resolvedState,
         passBurned: true,
         burnedAt: effectiveBurnedAt,
       };
@@ -1730,7 +1797,7 @@
   }
 
   async function refreshRotatingReleasePass(deal) {
-    if (!deal || deal.state !== 'VERIFIED_RELEASED' || deal.passBurned === true) {
+    if (!isPassOpenState(deal)) {
       stopHmacRotation();
       return;
     }
@@ -1773,7 +1840,7 @@
     }
 
     const latestDeal = getActiveDeal();
-    if (!latestDeal || latestDeal.id !== deal.id || latestDeal.passBurned === true) {
+    if (!latestDeal || latestDeal.id !== deal.id || !isPassOpenState(latestDeal)) {
       stopHmacRotation();
       return;
     }
@@ -1795,7 +1862,11 @@
     }
 
     const afterDeriveDeal = getActiveDeal();
-    if (!afterDeriveDeal || afterDeriveDeal.id !== deal.id || afterDeriveDeal.passBurned === true) {
+    if (
+      !afterDeriveDeal ||
+      afterDeriveDeal.id !== deal.id ||
+      !isPassOpenState(afterDeriveDeal)
+    ) {
       stopHmacRotation();
       return;
     }
@@ -1879,6 +1950,250 @@
     } finally {
       state.isBurningPass = false;
     }
+  }
+
+  async function submitHandshakeConfirmation(deal, payloadBody, methodLabel) {
+    const idEnc = encodeURIComponent(deal.id);
+    if (state.offlineDemoMode) {
+      markDealPassBurned(deal.id, new Date().toISOString(), 'FULFILLED');
+      renderAll();
+      showToast(`Entrega confirmada (${methodLabel}) y sellada localmente`, 'verified');
+      return true;
+    }
+
+    const res = await apiFetchCandidates([
+      { url: `/api/deals/${idEnc}/confirm-handshake`, method: 'POST', body: payloadBody },
+    ]);
+    const verdict = res.verification || res.result || res;
+    if (verdict.valid || res.passBurned === true || (res.deal && res.deal.state === 'FULFILLED')) {
+      markDealPassBurned(
+        deal.id,
+        res.burnedAt || (res.deal && res.deal.burnedAt),
+        (res.deal && res.deal.state) || 'FULFILLED',
+      );
+      await ingestServerPayload(res);
+      renderAll();
+      showToast(
+        `Entrega confirmada con ${methodLabel} (ventana ${verdict.matchedWindow || 'T'})`,
+        'verified',
+      );
+      return true;
+    }
+
+    showToast(`Credencial rechazada: ${verdict.reason || 'TOKEN_INVALID'}`, 'alert');
+    return false;
+  }
+
+  async function handleConfirmHandshakeWithNip(evt) {
+    evt.preventDefault();
+    const deal = getActiveDeal();
+    if (!deal || !isPassOpenState(deal) || state.isConfirmingNip) return;
+
+    const cleanPin = (dom.providerNipInput.value || '').replace(/\D/g, '').trim();
+    if (!/^\d{6}$/.test(cleanPin)) {
+      showToast('Ingresa el NIP numérico de 6 dígitos del Cliente', 'alert');
+      return;
+    }
+
+    state.isConfirmingNip = true;
+    if (dom.btnConfirmNip) {
+      dom.btnConfirmNip.disabled = true;
+      dom.btnConfirmNip.textContent = 'Validando NIP…';
+    }
+
+    try {
+      const ok = await submitHandshakeConfirmation(
+        deal,
+        { dealId: deal.id, pin: cleanPin, consume: true },
+        'NIP',
+      );
+      if (ok && dom.providerNipInput) {
+        dom.providerNipInput.value = '';
+      }
+    } catch (err) {
+      const reason = err && err.payload && (err.payload.reason || err.payload.error);
+      if (reason === 'TOKEN_ALREADY_BURNED' || reason === 'TOKEN_ALREADY_USED') {
+        markDealPassBurned(deal.id, err.payload && err.payload.burnedAt, 'FULFILLED');
+        renderAll();
+        showToast('La entrega ya fue confirmada y sellada previamente', 'alert');
+      } else {
+        showToast((err && err.message) || `NIP rechazado: ${reason || 'INVÁLIDO'}`, 'alert');
+      }
+    } finally {
+      state.isConfirmingNip = false;
+      if (dom.btnConfirmNip) {
+        dom.btnConfirmNip.disabled = false;
+        dom.btnConfirmNip.textContent = 'Confirmar Entrega con NIP';
+      }
+    }
+  }
+
+  let qrScannerStream = null;
+  let qrScannerRaf = null;
+
+  function stopQrScannerCamera() {
+    if (qrScannerRaf !== null) {
+      window.cancelAnimationFrame(qrScannerRaf);
+      qrScannerRaf = null;
+    }
+    if (qrScannerStream) {
+      qrScannerStream.getTracks().forEach((track) => track.stop());
+      qrScannerStream = null;
+    }
+    if (dom.qrScannerVideo) {
+      dom.qrScannerVideo.srcObject = null;
+    }
+    if (dom.qrScannerVideoWrap) {
+      dom.qrScannerVideoWrap.hidden = true;
+    }
+  }
+
+  function closeQrScannerModal() {
+    stopQrScannerCamera();
+    if (dom.qrScannerModal) {
+      dom.qrScannerModal.hidden = true;
+    }
+  }
+
+  async function openQrScannerModal() {
+    const deal = getActiveDeal();
+    if (!deal || !isPassOpenState(deal) || !dom.qrScannerModal) return;
+
+    dom.qrScannerModal.hidden = false;
+    if (dom.qrScannerPayloadInput) {
+      dom.qrScannerPayloadInput.value =
+        (state.rotatingPass && state.rotatingPass.qrPayload) || '';
+    }
+
+    if (
+      navigator.mediaDevices &&
+      navigator.mediaDevices.getUserMedia &&
+      'BarcodeDetector' in window
+    ) {
+      try {
+        dom.qrScannerStatus.textContent = 'Cámara activa · Apunta al QR rotativo del Proveedor…';
+        qrScannerStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
+        dom.qrScannerVideo.srcObject = qrScannerStream;
+        dom.qrScannerVideoWrap.hidden = false;
+        const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+
+        const scanLoop = async () => {
+          if (!qrScannerStream || !dom.qrScannerVideo || dom.qrScannerModal.hidden) return;
+          try {
+            const codes = await detector.detect(dom.qrScannerVideo);
+            if (codes && codes.length > 0 && codes[0].rawValue) {
+              dom.qrScannerPayloadInput.value = codes[0].rawValue;
+              stopQrScannerCamera();
+              await handleValidateQrPayload();
+              return;
+            }
+          } catch {
+            // ignorar frame ilegible
+          }
+          qrScannerRaf = window.requestAnimationFrame(scanLoop);
+        };
+        qrScannerRaf = window.requestAnimationFrame(scanLoop);
+      } catch {
+        dom.qrScannerStatus.textContent =
+          'No se pudo abrir la cámara. Pega o valida directamente el payload JSON del QR.';
+      }
+    } else {
+      dom.qrScannerStatus.textContent =
+        'Tu navegador no soporta escaneo nativo BarcodeDetector; valida directamente el payload JSON del QR.';
+    }
+  }
+
+  async function handleValidateQrPayload() {
+    const deal = getActiveDeal();
+    if (!deal || !isPassOpenState(deal) || state.isValidatingQr) return;
+
+    const qrPayload = ((dom.qrScannerPayloadInput && dom.qrScannerPayloadInput.value) || '').trim();
+    if (!qrPayload) {
+      showToast('Pega o escanea el payload JSON del QR del Proveedor', 'alert');
+      return;
+    }
+
+    state.isValidatingQr = true;
+    if (dom.btnValidateQrPayload) {
+      dom.btnValidateQrPayload.disabled = true;
+      dom.btnValidateQrPayload.textContent = 'Validando QR…';
+    }
+
+    try {
+      const ok = await submitHandshakeConfirmation(
+        deal,
+        { dealId: deal.id, qrPayload, consume: true },
+        'QR HMAC',
+      );
+      if (ok) {
+        closeQrScannerModal();
+      }
+    } catch (err) {
+      const reason = err && err.payload && (err.payload.reason || err.payload.error);
+      if (reason === 'TOKEN_ALREADY_BURNED' || reason === 'TOKEN_ALREADY_USED') {
+        markDealPassBurned(deal.id, err.payload && err.payload.burnedAt, 'FULFILLED');
+        closeQrScannerModal();
+        renderAll();
+        showToast('La entrega ya fue confirmada y sellada previamente', 'alert');
+      } else {
+        showToast((err && err.message) || `QR rechazado: ${reason || 'INVÁLIDO'}`, 'alert');
+      }
+    } finally {
+      state.isValidatingQr = false;
+      if (dom.btnValidateQrPayload) {
+        dom.btnValidateQrPayload.disabled = false;
+        dom.btnValidateQrPayload.textContent = 'Validar QR y Sellar Entrega';
+      }
+    }
+  }
+
+  function resetClientForNewDeal() {
+    state.activeDealId = '__new__';
+    state.compressedEvidence = null;
+    state.rotatingPass = null;
+    state.lastFetchedHmacKey = '';
+    lastReleaseQrPayload = '';
+    stopHmacRotation();
+    stopCodiQrCountdown();
+    stopWebcam();
+    closeQrScannerModal();
+    if (dom.contractPrompt) dom.contractPrompt.value = '';
+    if (dom.codiPhone) dom.codiPhone.value = '';
+    if (dom.providerNipInput) dom.providerNipInput.value = '';
+    if (state.viewMode === 'provider' || state.viewMode === 'ledger') {
+      setViewMode('split');
+    }
+    renderAll();
+    syncUrlQueryParams();
+    if (dom.contractPrompt) dom.contractPrompt.focus();
+  }
+
+  function getOtherActiveDeals(excludeDealId) {
+    const activeStates = new Set([
+      'READY_FOR_HANDSHAKE',
+      'EVIDENCE_SUBMITTED',
+      'FUNDS_LOCKED',
+      'AWAITING_CODI',
+      'DRAFT',
+    ]);
+    return state.deals.filter((d) => d.id !== excludeDealId && activeStates.has(d.state));
+  }
+
+  function handleProviderNextDeal() {
+    const current = getActiveDeal();
+    const others = getOtherActiveDeals(current ? current.id : '');
+    stopHmacRotation();
+    state.compressedEvidence = null;
+    state.rotatingPass = null;
+    state.lastFetchedHmacKey = '';
+    lastReleaseQrPayload = '';
+    if (dom.providerNipInput) dom.providerNipInput.value = '';
+    state.activeDealId = others.length > 0 ? others[0].id : '__new__';
+    renderAll();
+    syncUrlQueryParams();
   }
 
   // Bóveda Ledger: Tamper Test (#EF4444) y Restaurar
@@ -1969,6 +2284,11 @@
           activeStep = 3;
           completedThrough = 2;
           break;
+        case 'READY_FOR_HANDSHAKE':
+          activeStep = 4;
+          completedThrough = 3;
+          break;
+        case 'FULFILLED':
         case 'VERIFIED_RELEASED':
           activeStep = 4;
           completedThrough = 4;
@@ -2123,10 +2443,21 @@
       stopCodiQrCountdown();
     }
 
-    // Etapa Bloqueada / Auditada / Liquidada
-    const postLockStates = ['FUNDS_LOCKED', 'EVIDENCE_SUBMITTED', 'VERIFIED_RELEASED', 'REJECTED', 'EXPIRED'];
+    // Etapa Bloqueada / Doble Candado / Auditada / Sellada
+    const postLockStates = [
+      'FUNDS_LOCKED',
+      'EVIDENCE_SUBMITTED',
+      'READY_FOR_HANDSHAKE',
+      'FULFILLED',
+      'VERIFIED_RELEASED',
+      'REJECTED',
+      'EXPIRED',
+    ];
     if (postLockStates.includes(deal.state)) {
       dom.emitterStageLocked.hidden = false;
+      if (dom.emitterHandshakeBox) dom.emitterHandshakeBox.hidden = true;
+      if (dom.emitterFulfilledSeal) dom.emitterFulfilledSeal.hidden = true;
+      if (dom.btnEmitterNewDeal) dom.btnEmitterNewDeal.hidden = true;
 
       if (deal.state === 'FUNDS_LOCKED' || deal.state === 'EVIDENCE_SUBMITTED') {
         dom.emitterLockIcon.className = 'status-orb status-orb--verified';
@@ -2141,20 +2472,55 @@
         dom.emitterTtlBarWrap.hidden = false;
         dom.emitterAuditSummary.hidden = true;
         dom.btnViewCertificate.hidden = true;
-      } else if (deal.state === 'VERIFIED_RELEASED') {
+      } else if (deal.state === 'READY_FOR_HANDSHAKE') {
         dom.emitterLockIcon.className = 'status-orb status-orb--verified';
-        dom.emitterLockOverline.textContent = 'Liquidación ejecutada en Libro Mayor SHA-256';
-        dom.emitterLockHeadline.textContent = 'Fondos liberados al Proveedor';
+        dom.emitterLockOverline.textContent = 'Evidencia aprobada · Doble candado activo';
+        dom.emitterLockHeadline.textContent = 'Confirma la entrega para liberar fondos';
         dom.emitterLockDescription.textContent =
-          'La evidencia cumplió los criterios contractuales y la prueba física anti-spoofing.';
+          'Los fondos permanecen protegidos en CUSTODIA_ESCROW hasta validar tu NIP de 6 dígitos o el QR rotativo del Proveedor.';
+        dom.emitterTtlBox.hidden = false;
+        dom.emitterTtlBarWrap.hidden = false;
+        dom.btnViewCertificate.hidden = true;
+        if (dom.emitterHandshakeBox) dom.emitterHandshakeBox.hidden = false;
+
+        if (deal.aiAudit) {
+          dom.emitterAuditSummary.hidden = false;
+          dom.emitterAuditBadge.dataset.state = 'READY_FOR_HANDSHAKE';
+          dom.emitterAuditBadge.textContent = 'APROBADO POR GEMINI';
+          dom.emitterAuditConfidence.textContent = `CONFIANZA ${formatConfidence(deal.aiAudit.confidence)}`;
+          dom.emitterAuditReasoning.textContent = deal.aiAudit.reasoning || '';
+        }
+      } else if (deal.state === 'FULFILLED' || deal.state === 'VERIFIED_RELEASED') {
+        const isSealed = isDealSealedState(deal);
+        dom.emitterLockIcon.className = 'status-orb status-orb--verified';
+        dom.emitterLockOverline.textContent = isSealed
+          ? 'Doble candado verificado · Ledger SHA-256'
+          : 'Liquidación ejecutada en Libro Mayor SHA-256';
+        dom.emitterLockHeadline.textContent = isSealed
+          ? 'Entrega confirmada y sellada'
+          : 'Fondos liberados al Proveedor';
+        dom.emitterLockDescription.textContent = isSealed
+          ? 'La entrega quedó cerrada definitivamente y los fondos fueron liquidados al Proveedor.'
+          : 'La evidencia cumplió los criterios contractuales y la prueba física anti-spoofing.';
         dom.emitterTtlBox.hidden = true;
         dom.emitterTtlBarWrap.hidden = true;
         dom.btnViewCertificate.hidden = false;
 
+        if (isSealed) {
+          if (dom.emitterFulfilledSeal) dom.emitterFulfilledSeal.hidden = false;
+          if (dom.emitterSealedFolio) {
+            dom.emitterSealedFolio.textContent = `FOLIO · PACTUM-${deal.id.toUpperCase()}`;
+          }
+          if (dom.emitterSealedTimestamp) {
+            dom.emitterSealedTimestamp.textContent = deal.burnedAt || deal.updatedAt || '—';
+          }
+          if (dom.btnEmitterNewDeal) dom.btnEmitterNewDeal.hidden = false;
+        }
+
         if (deal.aiAudit) {
           dom.emitterAuditSummary.hidden = false;
-          dom.emitterAuditBadge.dataset.state = 'VERIFIED_RELEASED';
-          dom.emitterAuditBadge.textContent = 'APROBADO POR GEMINI';
+          dom.emitterAuditBadge.dataset.state = deal.state;
+          dom.emitterAuditBadge.textContent = isSealed ? 'SELLADO Y LIBERADO' : 'APROBADO POR GEMINI';
           dom.emitterAuditConfidence.textContent = `CONFIANZA ${formatConfidence(deal.aiAudit.confidence)}`;
           dom.emitterAuditReasoning.textContent = deal.aiAudit.reasoning || '';
         }
@@ -2236,12 +2602,19 @@
       return;
     }
 
-    if (deal.state === 'VERIFIED_RELEASED') {
+    if (
+      deal.state === 'READY_FOR_HANDSHAKE' ||
+      deal.state === 'FULFILLED' ||
+      deal.state === 'VERIFIED_RELEASED'
+    ) {
       dom.providerStageWaiting.hidden = true;
       dom.providerStageCapture.hidden = true;
       dom.providerStageExpired.hidden = true;
       dom.providerStageReleased.hidden = false;
-      dom.providerTtlClock.textContent = 'LIQUIDADO';
+      const isSealed = isDealSealedState(deal);
+      const isHandshake = deal.state === 'READY_FOR_HANDSHAKE' && !isSealed;
+
+      dom.providerTtlClock.textContent = isHandshake ? 'DOBLE CANDADO' : 'LIQUIDADO';
       dom.providerTtlClock.className = 'ttl-clock mono-num is-verified';
 
       if (deal.aiAudit) {
@@ -2250,16 +2623,23 @@
           deal.aiAudit.reasoning || deal.aiAudit.certificateText || 'Evidencia validada por Gemini Vision.';
       }
 
-      if (deal.passBurned === true) {
+      if (isSealed) {
         stopHmacRotation();
         renderBurnedPassSeal(deal);
       } else {
-        if (dom.releasePassStatePill) dom.releasePassStatePill.textContent = 'LIBERADO';
+        if (dom.releasePassStatePill) {
+          dom.releasePassStatePill.dataset.state = deal.state;
+          dom.releasePassStatePill.textContent = isHandshake ? 'DOBLE CANDADO' : 'LIBERADO';
+        }
         if (dom.releaseQrCanvas) dom.releaseQrCanvas.hidden = false;
         if (dom.releaseBurnedSeal) dom.releaseBurnedSeal.hidden = true;
         if (dom.hmacCountdownLabel) dom.hmacCountdownLabel.textContent = 'Rotación HMAC';
         if (dom.btnCopyHmac) dom.btnCopyHmac.disabled = false;
+        if (dom.providerNipForm) dom.providerNipForm.hidden = !isHandshake;
+        if (dom.btnProviderNextDeal) dom.btnProviderNextDeal.hidden = true;
+        if (dom.providerActiveOrdersBox) dom.providerActiveOrdersBox.hidden = true;
         if (dom.btnVerifyBurnToken) {
+          dom.btnVerifyBurnToken.hidden = isHandshake;
           dom.btnVerifyBurnToken.disabled = state.isBurningPass;
           dom.btnVerifyBurnToken.textContent = state.isBurningPass
             ? 'Sellando pase…'
@@ -2345,7 +2725,10 @@
   let lastReleaseQrPayload = '';
 
   function renderBurnedPassSeal(deal) {
-    if (dom.releasePassStatePill) dom.releasePassStatePill.textContent = 'SELLADO';
+    if (dom.releasePassStatePill) {
+      dom.releasePassStatePill.dataset.state = 'FULFILLED';
+      dom.releasePassStatePill.textContent = 'SELLADO';
+    }
     if (dom.releaseQrCanvas) dom.releaseQrCanvas.hidden = true;
     if (dom.releaseBurnedSeal) dom.releaseBurnedSeal.hidden = false;
     if (dom.releaseBurnedFolio) {
@@ -2363,18 +2746,44 @@
     if (dom.releaseNumericCode) dom.releaseNumericCode.textContent = 'SELLADO';
     if (dom.releaseHmacShort) {
       dom.releaseHmacShort.textContent = 'QUEMADO';
-      dom.releaseHmacShort.title = 'Pase de liberación quemado y sellado';
+      dom.releaseHmacShort.title = 'Entrega confirmada y sellada';
     }
     if (dom.btnCopyHmac) dom.btnCopyHmac.disabled = true;
+    if (dom.providerNipForm) dom.providerNipForm.hidden = true;
     if (dom.btnVerifyBurnToken) {
+      dom.btnVerifyBurnToken.hidden = true;
       dom.btnVerifyBurnToken.disabled = true;
-      dom.btnVerifyBurnToken.textContent = 'Pase Quemado y Sellado';
+      dom.btnVerifyBurnToken.textContent = 'Entrega Confirmada y Sellada';
+    }
+    if (dom.btnProviderNextDeal) dom.btnProviderNextDeal.hidden = false;
+
+    if (dom.providerActiveOrdersBox && dom.providerActiveDealSelect) {
+      const others = getOtherActiveDeals(deal.id);
+      if (others.length > 0) {
+        dom.providerActiveOrdersBox.hidden = false;
+        dom.providerActiveDealSelect.textContent = '';
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = `Seleccionar otro pedido activo (${others.length})`;
+        dom.providerActiveDealSelect.appendChild(placeholder);
+        others.forEach((item) => {
+          const opt = document.createElement('option');
+          opt.value = item.id;
+          opt.textContent = `${formatCentsMxn(item.amountCents)} · ${item.title || item.id} [${item.state}]`;
+          dom.providerActiveDealSelect.appendChild(opt);
+        });
+      } else {
+        dom.providerActiveOrdersBox.hidden = true;
+      }
     }
   }
 
   function renderReleasePassCredentials(forceCipher) {
     if (!state.rotatingPass) return;
     scrambleText(dom.releaseNumericCode, state.rotatingPass.numericCode, 220, forceCipher);
+    if (dom.emitterHandshakeNip) {
+      scrambleText(dom.emitterHandshakeNip, state.rotatingPass.numericCode, 220, forceCipher);
+    }
     scrambleText(
       dom.releaseHmacShort,
       truncateHash(state.rotatingPass.token),
@@ -2593,7 +3002,7 @@
     const deal = getActiveDeal();
     if (!deal) return;
 
-    const timedStates = ['FUNDS_LOCKED', 'EVIDENCE_SUBMITTED'];
+    const timedStates = ['FUNDS_LOCKED', 'EVIDENCE_SUBMITTED', 'READY_FOR_HANDSHAKE'];
     if (!timedStates.includes(deal.state) || !deal.expiresAt) {
       return;
     }
@@ -2634,7 +3043,7 @@
 
   function updateHmacRingProgress() {
     const deal = getActiveDeal();
-    if (!deal || deal.state !== 'VERIFIED_RELEASED' || deal.passBurned === true) {
+    if (!isPassOpenState(deal)) {
       stopHmacRotation();
       return;
     }
@@ -2649,7 +3058,11 @@
     const dashOffset = RING_CIRCUMFERENCE * (1 - fractionRemaining);
     dom.hmacRingProgress.style.strokeDashoffset = dashOffset.toFixed(2);
     dom.hmacRingProgress.classList.toggle('is-rotating-soon', remainingSec <= 5);
-    dom.hmacCountdownText.textContent = `${String(remainingSec).padStart(2, '0')}s`;
+    const label = `${String(remainingSec).padStart(2, '0')}s`;
+    dom.hmacCountdownText.textContent = label;
+    if (dom.emitterHandshakeCountdown) {
+      dom.emitterHandshakeCountdown.textContent = label;
+    }
 
     const currentWindow = Math.floor(nowMs / windowMs);
     if (!state.rotatingPass || state.rotatingPass.windowIndex !== currentWindow) {
@@ -2899,6 +3312,48 @@
 
     dom.btnOpenActaProvider.addEventListener('click', openActaModal);
     dom.btnVerifyBurnToken.addEventListener('click', handleVerifyAndBurnHmacToken);
+    if (dom.btnScanProviderQr) {
+      dom.btnScanProviderQr.addEventListener('click', openQrScannerModal);
+    }
+    if (dom.btnCloseQrScanner) {
+      dom.btnCloseQrScanner.addEventListener('click', closeQrScannerModal);
+    }
+    if (dom.qrScannerModal) {
+      dom.qrScannerModal.addEventListener('click', (evt) => {
+        if (evt.target === dom.qrScannerModal) closeQrScannerModal();
+      });
+    }
+    if (dom.btnValidateQrPayload) {
+      dom.btnValidateQrPayload.addEventListener('click', handleValidateQrPayload);
+    }
+    if (dom.providerNipForm) {
+      dom.providerNipForm.addEventListener('submit', handleConfirmHandshakeWithNip);
+    }
+    if (dom.providerNipInput) {
+      dom.providerNipInput.addEventListener('input', () => {
+        dom.providerNipInput.value = dom.providerNipInput.value.replace(/\D/g, '').slice(0, 6);
+      });
+    }
+    if (dom.btnEmitterNewDeal) {
+      dom.btnEmitterNewDeal.addEventListener('click', resetClientForNewDeal);
+    }
+    if (dom.btnProviderNextDeal) {
+      dom.btnProviderNextDeal.addEventListener('click', handleProviderNextDeal);
+    }
+    if (dom.providerActiveDealSelect) {
+      dom.providerActiveDealSelect.addEventListener('change', () => {
+        const pickedId = dom.providerActiveDealSelect.value;
+        if (!pickedId) return;
+        state.activeDealId = pickedId;
+        state.compressedEvidence = null;
+        state.rotatingPass = null;
+        state.lastFetchedHmacKey = '';
+        lastReleaseQrPayload = '';
+        stopHmacRotation();
+        renderAll();
+        syncUrlQueryParams();
+      });
+    }
 
     // Tira Ledger & Bóveda FLIP
     dom.btnCopyStripHash.addEventListener('click', () => {

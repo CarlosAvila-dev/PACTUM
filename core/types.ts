@@ -3,6 +3,8 @@ export type DealState =
   | 'AWAITING_CODI'
   | 'FUNDS_LOCKED'
   | 'EVIDENCE_SUBMITTED'
+  | 'READY_FOR_HANDSHAKE'
+  | 'FULFILLED'
   | 'VERIFIED_RELEASED'
   | 'REJECTED'
   | 'EXPIRED';
