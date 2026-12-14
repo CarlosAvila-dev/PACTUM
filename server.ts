@@ -745,10 +745,24 @@ async function handlePeyWebhook(
   res: Response,
   next: NextFunction,
 ): Promise<void> {
-  try {
-    const rawBody =
-      typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body ?? {});
+  const rawBody =
+    typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body ?? {});
 
+  console.log('[PACTUM][webhook-pey] Incoming request', {
+    method: req.method,
+    path: req.originalUrl,
+    webhookId: req.headers['webhook-id'],
+    webhookTimestamp: req.headers['webhook-timestamp'],
+    hasSignature: Boolean(req.headers['webhook-signature']),
+    contentType: req.headers['content-type'],
+    rawBodyLength: Buffer.byteLength(rawBody, 'utf8'),
+    body:
+      req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0
+        ? req.body
+        : rawBody,
+  });
+
+  try {
     const result = await processPeyWebhook(rawBody, req.headers);
 
     if (!result.idempotent) {
@@ -1386,7 +1400,7 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 // ============================================================================
-// CICLO DE VIDA DEL SERVIDOR & WORKER EN SEGUNDO PLANO (TTL 180s)
+// CICLO DE VIDA DEL SERVIDOR & WORKER EN SEGUNDO PLANO (TTL 300s)
 // ============================================================================
 export async function startServer(
   port: number = Number.parseInt(process.env.PORT ?? '3000', 10) || 3000,

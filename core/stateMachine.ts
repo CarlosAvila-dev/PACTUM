@@ -1,6 +1,6 @@
 import type { Deal, DealState } from './types';
 
-export const DEFAULT_DEAL_TTL_SECONDS = 180;
+export const DEFAULT_DEAL_TTL_SECONDS = 300;
 
 export const DEAL_STATES: readonly DealState[] = Object.freeze([
   'DRAFT',
@@ -122,7 +122,7 @@ export interface TransitionDealOptions {
 
 /**
  * Ejecuta una transición de estado estricta sobre un `Deal` devolviendo una copia inmutable.
- * Valida reglas del ciclo de vida, TTL de 180s desde fondeo, aritmética entera en centavos y auditoría IA.
+ * Valida reglas del ciclo de vida, TTL de 300s desde fondeo, aritmética entera en centavos y auditoría IA.
  */
 export function transitionDeal(
   deal: Deal,
@@ -164,7 +164,7 @@ export function transitionDeal(
     updatedAt: nowIso,
   };
 
-  // Al fondear (FUNDS_LOCKED), fijar automáticamente el TTL de 180s si no se especificó
+  // Al fondear (FUNDS_LOCKED), fijar automáticamente el TTL de 300s si no se especificó
   if (nextState === 'FUNDS_LOCKED' && !nextDeal.expiresAt) {
     nextDeal.expiresAt = computeExpiresAt(nowMs, options.ttlSeconds);
   }

@@ -17,7 +17,7 @@ import {
   saveDeal,
 } from '../storage/db';
 
-export const CODI_TTL_SECONDS = 180;
+export const CODI_TTL_SECONDS = 300;
 export const PEY_MIN_EXPIRATION_SECONDS = 360;
 export const DEFAULT_PEY_API_BASE_URL = 'https://api.pey.mx';
 const PEY_HTTP_TIMEOUT_MS = 10_000;
@@ -417,7 +417,7 @@ function buildSandboxCodiCharge(
 
 /**
  * Cliente HTTP hacia `https://api.pey.mx` para crear Mensajes de Cobro CoDi (QR o Push Notification)
- * con expiración estricta de 180 segundos.
+ * con expiración estricta de 300 segundos.
  */
 export async function createCodiCharge(
   input: CreateCodiChargeInput,
@@ -486,7 +486,7 @@ export async function createCodiCharge(
 
   const endpoint = method === 'QR' ? '/codi/qr' : '/codi/pn';
   // api.pey.mx exige expiration === 0 (sin expiración) o >= 360 segundos (6 min);
-  // PACTUM mantiene su TTL interno de custodia (180s) de forma independiente.
+  // PACTUM mantiene su TTL interno de custodia (300s) de forma independiente.
   const peyExpirationSeconds = Math.max(expirationSeconds, PEY_MIN_EXPIRATION_SECONDS);
   // api.pey.mx solo acepta valores escalares planos en metadata (sin objetos anidados)
   // y los devuelve dentro de payload.metadata.externalMetadata en webhooks.
@@ -718,7 +718,7 @@ async function resolveDealForWebhook(payload: PeyWebhookPayload): Promise<Deal |
 /**
  * Verifica criptográficamente un webhook entrante de Pey conforme a Standard Webhooks,
  * aplica idempotencia estricta por `webhook-id`, valida monto exacto (`paidCents === expectedCents`),
- * bloquea los fondos en `CUSTODIA_ESCROW` con TTL de 180s y asienta en el Ledger SHA-256.
+ * bloquea los fondos en `CUSTODIA_ESCROW` con TTL de 300s y asienta en el Ledger SHA-256.
  */
 export async function processPeyWebhook(
   rawBody: string | Buffer,
@@ -818,7 +818,7 @@ export async function processPeyWebhook(
 
     const nowMs = options.nowMs ?? Date.now();
 
-    // 4. Control de expiración previa del cobro CoDi (TTL 180s)
+    // 4. Control de expiración previa del cobro CoDi (TTL 300s)
     if (isDealExpired(deal, nowMs)) {
       if (deal.state === 'AWAITING_CODI') {
         const expiredDeal = transitionDeal(deal, 'EXPIRED', { now: nowMs });
@@ -831,7 +831,7 @@ export async function processPeyWebhook(
       );
     }
 
-    // 5. Transición estricta AWAITING_CODI -> FUNDS_LOCKED con ventana fresca de 180s para evidencia
+    // 5. Transición estricta AWAITING_CODI -> FUNDS_LOCKED con ventana fresca de 300s para evidencia
     let lockedDeal: Deal;
     try {
       lockedDeal = transitionDeal(deal, 'FUNDS_LOCKED', {

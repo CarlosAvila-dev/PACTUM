@@ -9,7 +9,7 @@
 
   const GENESIS_PREV_HASH = '0'.repeat(64);
   const HMAC_WINDOW_SECONDS = 30;
-  const ESCROW_TTL_SECONDS = 180;
+  const ESCROW_TTL_SECONDS = 300;
   const RING_CIRCUMFERENCE = 2 * Math.PI * 100; // r=100 -> 628.3185
   const CIPHER_ALPHABET = '0123456789ABCDEF';
   const VIEW_MODES = ['split', 'emitter', 'provider', 'ledger'];
@@ -91,6 +91,7 @@
     codiQrCanvas: $('codi-qr-canvas'),
     codiQrImg: $('codi-qr-img'),
     codiChargeId: $('codi-charge-id'),
+    codiTtlClock: $('codi-ttl-clock'),
     btnCopyCodiPayload: $('btn-copy-codi-payload'),
     btnSimulateCodi: $('btn-simulate-codi'),
 
@@ -1033,7 +1034,7 @@
       prevState !== 'EXPIRED'
     ) {
       state.isAuditingEvidence = false;
-      showToast('Ventana TTL de 180s expirada', 'alert');
+      showToast('Ventana TTL de 300s expirada', 'alert');
     }
   }
 
@@ -1061,11 +1062,22 @@
       shouldRender = true;
     }
 
+    const fallbackExpiresAt =
+      (inner.codiCharge && inner.codiCharge.expiresAt) || inner.expiresAt || undefined;
+
     if (inner.deal && inner.deal.id) {
-      upsertDeal(inner.deal);
+      upsertDeal(
+        fallbackExpiresAt && !inner.deal.expiresAt
+          ? { ...inner.deal, expiresAt: fallbackExpiresAt }
+          : inner.deal,
+      );
       shouldRender = true;
     } else if (inner.id && inner.state && typeof inner.amountCents === 'number') {
-      upsertDeal(inner);
+      upsertDeal(
+        fallbackExpiresAt && !inner.expiresAt
+          ? { ...inner, expiresAt: fallbackExpiresAt }
+          : inner,
+      );
       shouldRender = true;
     }
 
@@ -1485,6 +1497,7 @@
       state: 'AWAITING_CODI',
       peyChargeId: `pey_local_${id}`,
       qrPayload: JSON.stringify({ TYP: 20, CRY: 'MXN', AMT: amountCents, REF: id, DES: code }),
+      expiresAt: new Date(Date.now() + ESCROW_TTL_SECONDS * 1000).toISOString(),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -1515,6 +1528,12 @@
         { url: '/api/codi/charge', method: 'POST', body },
       ]);
       await ingestServerPayload(res);
+      const codiExpiresAt =
+        (res && (res.expiresAt || (res.codiCharge && res.codiCharge.expiresAt) || (res.deal && res.deal.expiresAt))) ||
+        '';
+      if (codiExpiresAt) {
+        startCodiQrCountdown(codiExpiresAt, (res.deal && res.deal.id) || deal.id);
+      }
       showToast('Mensaje de cobro CoDi emitido en api.pey.mx', 'verified');
     } catch (err) {
       showToast(err.message || 'Error al emitir orden CoDi', 'alert');
@@ -1974,6 +1993,7 @@
     if (deal.state === 'AWAITING_CODI') {
       dom.emitterStageCodi.hidden = false;
       dom.codiChargeId.textContent = deal.peyChargeId || deal.id;
+      startCodiQrCountdown(deal.expiresAt, deal.id);
 
       const payload =
         deal.qrPayload ||
@@ -1994,6 +2014,7 @@
       }
     } else {
       dom.emitterStageCodi.hidden = true;
+      stopCodiQrCountdown();
     }
 
     // Etapa Bloqueada / Auditada / Liquidada
@@ -2009,7 +2030,7 @@
             ? 'Gemini Vision auditando evidencia…'
             : 'Bóveda CoDi bloqueada · Esperando evidencia';
         dom.emitterLockDescription.textContent =
-          'El Receptor debe enviar fotografía con el código reto físico antes de que concluya el reloj TTL de 180 segundos.';
+          'El Receptor debe enviar fotografía con el código reto físico antes de que concluya el reloj TTL de 300 segundos.';
         dom.emitterTtlBox.hidden = false;
         dom.emitterTtlBarWrap.hidden = false;
         dom.emitterAuditSummary.hidden = true;
@@ -2051,7 +2072,7 @@
       } else if (deal.state === 'EXPIRED') {
         dom.emitterLockIcon.className = 'status-orb status-orb--alert';
         dom.emitterLockOverline.textContent = 'Ventana TTL agotada';
-        dom.emitterLockHeadline.textContent = 'Trato expirado tras 180s';
+        dom.emitterLockHeadline.textContent = 'Trato expirado tras 300s';
         dom.emitterLockDescription.textContent =
           'El tiempo límite de custodia expiró sin liberación.',
         dom.emitterTtlBox.hidden = true;
@@ -2360,8 +2381,61 @@
   }
 
   /* ------------------------------------------------------------------------
-     13. Relojes en Tiempo Real (180s Escrow TTL + 30s Anillo SVG HMAC)
+     13. Relojes en Tiempo Real (300s CoDi QR / Escrow TTL + 30s Anillo SVG HMAC)
      ------------------------------------------------------------------------ */
+  let codiQrTimerInterval = null;
+  let activeCodiTimerKey = '';
+
+  function stopCodiQrCountdown() {
+    if (codiQrTimerInterval !== null) {
+      window.clearInterval(codiQrTimerInterval);
+      codiQrTimerInterval = null;
+    }
+    activeCodiTimerKey = '';
+  }
+
+  function updateCodiQrClockText(expiresAt) {
+    if (!dom.codiTtlClock) return false;
+    const expiresMs = Date.parse(expiresAt || '');
+    if (Number.isNaN(expiresMs)) {
+      dom.codiTtlClock.textContent = formatSecondsClock(ESCROW_TTL_SECONDS);
+      dom.codiTtlClock.classList.remove('is-urgent');
+      return false;
+    }
+
+    const remainingSec = Math.max(0, (expiresMs - Date.now()) / 1000);
+    dom.codiTtlClock.textContent = remainingSec > 0 ? formatSecondsClock(remainingSec) : '00:00';
+    dom.codiTtlClock.classList.toggle('is-urgent', remainingSec <= 30);
+    return remainingSec > 0;
+  }
+
+  function startCodiQrCountdown(expiresAt, dealId = '') {
+    if (!expiresAt) {
+      stopCodiQrCountdown();
+      updateCodiQrClockText('');
+      return;
+    }
+
+    const timerKey = `${dealId}:${expiresAt}`;
+    if (codiQrTimerInterval !== null && activeCodiTimerKey === timerKey) {
+      return;
+    }
+
+    stopCodiQrCountdown();
+    activeCodiTimerKey = timerKey;
+
+    if (!updateCodiQrClockText(expiresAt)) {
+      activeCodiTimerKey = '';
+      return;
+    }
+
+    codiQrTimerInterval = window.setInterval(() => {
+      if (!updateCodiQrClockText(expiresAt)) {
+        stopCodiQrCountdown();
+      }
+    }, 1000);
+  }
+
   function updateTtlCountdowns() {
     const deal = getActiveDeal();
     if (!deal) return;

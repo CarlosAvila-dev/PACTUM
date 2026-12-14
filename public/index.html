@@ -260,11 +260,15 @@
                   <span class="overline">Esperando liquidación CoDi (api.pey.mx)</span>
                 </div>
                 <p class="body-copy">
-                  Al confirmarse el webhook firmado (<span class="mono-inline">Standard Webhooks · timingSafeEqual</span>), los fondos quedan bloqueados en <span class="mono-inline">CUSTODIA_ESCROW</span> con ventana TTL de 180&nbsp;segundos.
+                  Al confirmarse el webhook firmado (<span class="mono-inline">Standard Webhooks · timingSafeEqual</span>), los fondos quedan bloqueados en <span class="mono-inline">CUSTODIA_ESCROW</span> con ventana TTL de 300&nbsp;segundos.
                 </p>
                 <div class="kv-row">
                   <span class="overline">Referencia cargo</span>
                   <span id="codi-charge-id" class="mono-num kv-value">—</span>
+                </div>
+                <div class="kv-row">
+                  <span class="overline">Expira en</span>
+                  <span id="codi-ttl-clock" class="ttl-clock mono-num" aria-live="off">05:00</span>
                 </div>
                 <div class="codi-actions-row">
                   <button type="button" id="btn-copy-codi-payload" class="btn-secondary btn-compact">
@@ -291,7 +295,7 @@
                 </div>
                 <div id="emitter-ttl-box" class="ttl-readout">
                   <span class="overline">Expiración TTL</span>
-                  <span id="emitter-ttl-clock" class="ttl-clock mono-num">03:00</span>
+                  <span id="emitter-ttl-clock" class="ttl-clock mono-num">05:00</span>
                 </div>
               </div>
 
@@ -557,13 +561,13 @@
             </div>
           </div>
 
-          <!-- Sub-etapa P3: Estado Expirado (TTL 180s agotado) -->
+          <!-- Sub-etapa P3: Estado Expirado (TTL 300s agotado) -->
           <div id="provider-stage-expired" class="stage-block" hidden>
             <div class="alert-card">
-              <span class="overline alert-overline">TTL 180s Expirado</span>
+              <span class="overline alert-overline">TTL 300s Expirado</span>
               <h3 class="card-subheading">Ventana de custodia cerrada</h3>
               <p class="body-copy-sm">
-                El plazo de 180 segundos concluyó sin evidencia verificada. Inicia un nuevo pacto para generar otra orden de custodia.
+                El plazo de 300 segundos concluyó sin evidencia verificada. Inicia un nuevo pacto para generar otra orden de custodia.
               </p>
             </div>
           </div>

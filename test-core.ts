@@ -131,7 +131,7 @@ test('DB: mutex en memoria y escritura atómica resisten 20 escrituras concurren
 // 2. MÁQUINA DE ESTADOS ESTRICTA (/core/stateMachine.ts)
 // ============================================================================
 
-test('StateMachine: permite el flujo legal completo y asigna TTL de 180s al fondear', () => {
+test('StateMachine: permite el flujo legal completo y asigna TTL de 300s al fondear', () => {
   const t0 = Date.parse('2026-04-01T12:00:00.000Z');
   const draft = buildSampleDeal({ state: 'DRAFT' });
 
@@ -144,7 +144,7 @@ test('StateMachine: permite el flujo legal completo y asigna TTL de 180s al fond
 
   const locked = transitionDeal(awaiting, 'FUNDS_LOCKED', { now: t0 + 5000 });
   assert.equal(locked.state, 'FUNDS_LOCKED');
-  assert.equal(locked.expiresAt, new Date(t0 + 5000 + 180_000).toISOString());
+  assert.equal(locked.expiresAt, new Date(t0 + 5000 + 300_000).toISOString());
 
   const submitted = transitionDeal(locked, 'EVIDENCE_SUBMITTED', {
     now: t0 + 60_000,
@@ -211,7 +211,7 @@ test('StateMachine: bloquea todas las transiciones ilegales (saltos, retrocesos,
   }
 });
 
-test('StateMachine: bloquea liberación con auditoría rechazada y evidencia tras expirar TTL de 180s', () => {
+test('StateMachine: bloquea liberación con auditoría rechazada y evidencia tras expirar TTL de 300s', () => {
   const t0 = Date.parse('2026-04-01T12:00:00.000Z');
   const locked = transitionDeal(
     transitionDeal(buildSampleDeal(), 'AWAITING_CODI', { now: t0 }),
@@ -219,18 +219,18 @@ test('StateMachine: bloquea liberación con auditoría rechazada y evidencia tra
     { now: t0 },
   );
 
-  // Evidencia fuera de TTL (181 segundos después)
+  // Evidencia fuera de TTL (301 segundos después)
   assert.throws(
     () =>
       transitionDeal(locked, 'EVIDENCE_SUBMITTED', {
-        now: t0 + 181_000,
+        now: t0 + 301_000,
         patch: { evidenceImageBase64: 'data:image/jpeg;base64,BBBB' },
       }),
     DealExpiredError,
   );
 
   // Pero transicionar a EXPIRED sí está permitido
-  const expired = transitionDeal(locked, 'EXPIRED', { now: t0 + 181_000 });
+  const expired = transitionDeal(locked, 'EXPIRED', { now: t0 + 301_000 });
   assert.equal(expired.state, 'EXPIRED');
 
   // Liberación con auditoría reprobada o sin código reto -> bloqueada
