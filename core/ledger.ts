@@ -450,6 +450,70 @@ export async function recordFundsReleased(params: {
   });
 }
 
+/**
+ * Asiento de cierre criptográfico (0 centavos) al quemar/validar el pase HMAC-SHA256.
+ * Mantiene intacto el invariante de suma cero y la cadena SHA-256 sin volver a mover fondos.
+ */
+export async function recordPassBurned(params: {
+  dealId: string;
+  requestId?: string;
+  timestamp?: string;
+}): Promise<RecordLedgerEntryResult> {
+  const dealId = params.dealId.trim();
+  const requestId = (params.requestId ?? `burn-${dealId}`).trim();
+  if (!dealId) {
+    throw new LedgerError('INVALID_DEAL_ID', 'dealId must be a non-empty string');
+  }
+  if (!requestId) {
+    throw new LedgerError('INVALID_REQUEST_ID', 'requestId must be a non-empty string');
+  }
+
+  return withDbTransaction((db) => {
+    const preCheck = verifyLedgerEntries(db.ledger);
+    if (!preCheck.valid) {
+      throw new LedgerIntegrityError(preCheck);
+    }
+
+    const existing = db.ledger.find((entry) => entry.requestId === requestId);
+    if (existing) {
+      return {
+        entry: structuredClone(existing),
+        idempotentHit: true,
+        balances: computeAccountBalances(db.ledger),
+      };
+    }
+
+    const index = db.ledger.length;
+    const prevHash = index === 0 ? GENESIS_PREV_HASH : db.ledger[index - 1].hash;
+    const timestamp = params.timestamp ?? new Date().toISOString();
+
+    const unsignedEntry = {
+      index,
+      timestamp,
+      dealId,
+      event: 'PASS_BURNED',
+      debitAccount: 'CUSTODIA_ESCROW' as const,
+      creditAccount: 'PROVEEDOR_LIBERADO' as const,
+      amountCents: 0,
+      requestId,
+      prevHash,
+    };
+
+    const newEntry: LedgerEntry = {
+      ...unsignedEntry,
+      hash: computeLedgerEntryHash(unsignedEntry),
+    };
+
+    db.ledger.push(newEntry);
+
+    return {
+      entry: structuredClone(newEntry),
+      idempotentHit: false,
+      balances: computeAccountBalances(db.ledger),
+    };
+  });
+}
+
 export interface TamperTestOptions {
   /** Índice del asiento a alterar. Por defecto el último asiento con monto > 0. */
   entryIndex?: number;

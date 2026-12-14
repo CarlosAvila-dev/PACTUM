@@ -502,7 +502,7 @@
                   <span class="overline verified-overline">Liquidación condicional verificada</span>
                   <h3 class="section-heading">Pase de Liberación Dual</h3>
                 </div>
-                <span class="state-pill" data-state="VERIFIED_RELEASED">LIBERADO</span>
+                <span id="release-pass-state-pill" class="state-pill" data-state="VERIFIED_RELEASED">LIBERADO</span>
               </div>
 
               <div class="release-pass-grid">
@@ -515,10 +515,15 @@
                     </svg>
                     <div class="qr-frame qr-frame--hmac">
                       <canvas id="release-qr-canvas" width="148" height="148" aria-label="QR HMAC-SHA256 rotativo de liberación"></canvas>
+                      <div id="release-burned-seal" class="burned-seal" hidden role="status" aria-live="polite">
+                        <span class="burned-seal-title">PASE QUEMADO Y SELLADO</span>
+                        <span id="release-burned-folio" class="mono-num burned-seal-meta">FOLIO · —</span>
+                        <span id="release-burned-timestamp" class="mono-num burned-seal-meta">—</span>
+                      </div>
                     </div>
                   </div>
                   <div class="hmac-countdown-pill">
-                    <span class="overline">Rotación HMAC</span>
+                    <span id="hmac-countdown-label" class="overline">Rotación HMAC</span>
                     <span id="hmac-countdown-text" class="mono-num hmac-seconds">30s</span>
                   </div>
                 </div>

@@ -24,6 +24,7 @@ import {
   LedgerError,
   LedgerIntegrityError,
   recordFundsReleased,
+  recordPassBurned,
   resetSeed,
   tamperTest,
   verifyLedger,
@@ -502,7 +503,9 @@ app.get('/api/deals/:id', async (req: Request, res: Response, next: NextFunction
 
     const dealLedger = await getLedgerByDealId(deal.id);
     const releasePass =
-      deal.state === 'VERIFIED_RELEASED' ? buildReleasePass(deal.id) : undefined;
+      deal.state === 'VERIFIED_RELEASED' && !deal.passBurned
+        ? buildReleasePass(deal.id)
+        : undefined;
 
     res.status(200).json({
       deal,
@@ -1085,6 +1088,16 @@ async function handleGetDealHmacPass(
       return;
     }
 
+    if (deal.passBurned === true) {
+      res.status(409).json({
+        error: 'TOKEN_ALREADY_BURNED',
+        message: 'El pase de liberación ya fue quemado y validado.',
+        passBurned: true,
+        burnedAt: deal.burnedAt,
+      });
+      return;
+    }
+
     const releasePass = buildReleasePass(deal.id);
     res.status(200).json({
       releasePass,
@@ -1126,13 +1139,26 @@ async function handleVerifyAndBurnHmacPass(
       return;
     }
 
+    if (deal.passBurned === true) {
+      res.status(409).json({
+        valid: false,
+        dealId: deal.id,
+        reason: 'TOKEN_ALREADY_BURNED',
+        error: 'TOKEN_ALREADY_BURNED',
+        message: 'El pase de liberación ya fue quemado y validado.',
+        passBurned: true,
+        burnedAt: deal.burnedAt,
+      });
+      return;
+    }
+
     const token = typeof req.body?.token === 'string' ? req.body.token : '';
     const consume = req.body?.consume !== false;
     const verification = verifyRotatingHmacToken(deal.id, token, { consume });
 
     if (!verification.valid) {
       // Para la ruta de UI (/verify-token) devolvemos 200 con valid:false para mostrar el dictamen estructurado;
-      // para rutas REST estrictas (/verify-hmac, /burn-token) devolvemos 409/401.
+      // para rutas REST estrictas (/verify-hmac, /burn-token, /confirm-handshake) devolvemos 409/401.
       const isUiVerdictRoute = req.path.endsWith('/verify-token') || req.path.endsWith('/token/verify');
       const status = isUiVerdictRoute
         ? 200
@@ -1148,15 +1174,53 @@ async function handleVerifyAndBurnHmacPass(
       return;
     }
 
-    broadcastSseEvent(
-      'hmac:burned',
-      {
+    if (consume) {
+      const burnedAt = new Date().toISOString();
+      const burnLedger = await recordPassBurned({
         dealId: deal.id,
-        matchedWindow: verification.matchedWindow,
-        consumed: verification.consumed,
-      },
-      deal.id,
-    );
+        requestId: `burn-${deal.id}`,
+        timestamp: burnedAt,
+      });
+
+      const burnedDeal: Deal = {
+        ...deal,
+        passBurned: true,
+        burnedAt,
+        updatedAt: burnedAt,
+      };
+      const savedDeal = await saveDeal(burnedDeal);
+      const [ledger, integrity] = await Promise.all([getLedger(), verifyLedger()]);
+
+      broadcastSseEvent(
+        'hmac:burned',
+        {
+          deal: savedDeal,
+          dealId: savedDeal.id,
+          passBurned: true,
+          burnedAt,
+          matchedWindow: verification.matchedWindow,
+          consumed: verification.consumed,
+          ledgerEntry: burnLedger.entry,
+          ledger,
+          integrity,
+          balances: integrity.balances,
+        },
+        savedDeal.id,
+      );
+
+      res.status(200).json({
+        ...verification,
+        verification,
+        passBurned: true,
+        burnedAt,
+        deal: savedDeal,
+        ledgerEntry: burnLedger.entry,
+        ledger,
+        integrity,
+        balances: integrity.balances,
+      });
+      return;
+    }
 
     res.status(200).json({
       ...verification,
@@ -1167,6 +1231,7 @@ async function handleVerifyAndBurnHmacPass(
   }
 }
 
+app.post('/api/deals/:id/confirm-handshake', handleVerifyAndBurnHmacPass);
 app.post('/api/deals/:id/verify-hmac', handleVerifyAndBurnHmacPass);
 app.post('/api/deals/:id/burn-token', handleVerifyAndBurnHmacPass);
 app.post('/api/deals/:id/verify-token', handleVerifyAndBurnHmacPass);

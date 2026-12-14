@@ -35,6 +35,7 @@
     isCreatingDeal: false,
     isIssuingCodi: false,
     isAuditingEvidence: false,
+    isBurningPass: false,
     webcamStream: null,
     rotatingPass: null, // { dealId, token, numericCode, windowIndex, qrPayload }
     lastFetchedHmacKey: '',
@@ -150,8 +151,13 @@
     rejectedReasoning: $('rejected-reasoning'),
 
     providerStageReleased: $('provider-stage-released'),
+    releasePassStatePill: $('release-pass-state-pill'),
     hmacRingProgress: $('hmac-ring-progress'),
     releaseQrCanvas: $('release-qr-canvas'),
+    releaseBurnedSeal: $('release-burned-seal'),
+    releaseBurnedFolio: $('release-burned-folio'),
+    releaseBurnedTimestamp: $('release-burned-timestamp'),
+    hmacCountdownLabel: $('hmac-countdown-label'),
     hmacCountdownText: $('hmac-countdown-text'),
     releaseNumericCode: $('release-numeric-code'),
     releaseHmacShort: $('release-hmac-short'),
@@ -1036,6 +1042,13 @@
       state.isAuditingEvidence = false;
       showToast('Ventana TTL de 300s expirada', 'alert');
     }
+
+    if (isCurrent && incomingDeal.passBurned === true) {
+      stopHmacRotation();
+      state.rotatingPass = null;
+      state.lastFetchedHmacKey = '';
+      lastReleaseQrPayload = '';
+    }
   }
 
   async function ingestServerPayload(payload) {
@@ -1118,17 +1131,38 @@
       shouldRender = true;
     }
 
-    if (inner.releasePass && inner.releasePass.token && inner.releasePass.dealId) {
-      const rp = inner.releasePass;
-      state.rotatingPass = {
-        dealId: rp.dealId,
-        token: rp.token,
-        numericCode: rp.numericCode || deriveNumericCodeFromHex(rp.token),
-        windowIndex: rp.windowIndex,
-        qrPayload: rp.qrPayload,
-      };
-      state.lastFetchedHmacKey = `${rp.dealId}:${rp.windowIndex}`;
+    if (inner.passBurned === true && inner.dealId) {
+      const idx = state.deals.findIndex((d) => d.id === inner.dealId);
+      if (idx >= 0) {
+        state.deals[idx] = {
+          ...state.deals[idx],
+          passBurned: true,
+          burnedAt: inner.burnedAt || state.deals[idx].burnedAt || new Date().toISOString(),
+        };
+      }
+      if (state.activeDealId === inner.dealId) {
+        stopHmacRotation();
+        state.rotatingPass = null;
+        state.lastFetchedHmacKey = '';
+        lastReleaseQrPayload = '';
+      }
       shouldRender = true;
+    }
+
+    if (inner.releasePass && inner.releasePass.token && inner.releasePass.dealId) {
+      const targetDeal = state.deals.find((d) => d.id === inner.releasePass.dealId);
+      if (!targetDeal || targetDeal.passBurned !== true) {
+        const rp = inner.releasePass;
+        state.rotatingPass = {
+          dealId: rp.dealId,
+          token: rp.token,
+          numericCode: rp.numericCode || deriveNumericCodeFromHex(rp.token),
+          windowIndex: rp.windowIndex,
+          qrPayload: rp.qrPayload,
+        };
+        state.lastFetchedHmacKey = `${rp.dealId}:${rp.windowIndex}`;
+        shouldRender = true;
+      }
     }
 
     const serverIntegrity =
@@ -1677,8 +1711,29 @@
     return GENESIS_PREV_HASH;
   }
 
+  function markDealPassBurned(dealId, burnedAt) {
+    if (!dealId) return;
+    const effectiveBurnedAt = burnedAt || new Date().toISOString();
+    stopHmacRotation();
+    state.rotatingPass = null;
+    state.lastFetchedHmacKey = '';
+    lastReleaseQrPayload = '';
+
+    const idx = state.deals.findIndex((d) => d.id === dealId);
+    if (idx >= 0) {
+      state.deals[idx] = {
+        ...state.deals[idx],
+        passBurned: true,
+        burnedAt: effectiveBurnedAt,
+      };
+    }
+  }
+
   async function refreshRotatingReleasePass(deal) {
-    if (!deal || deal.state !== 'VERIFIED_RELEASED') return;
+    if (!deal || deal.state !== 'VERIFIED_RELEASED' || deal.passBurned === true) {
+      stopHmacRotation();
+      return;
+    }
     const windowIndex = Math.floor(Date.now() / (HMAC_WINDOW_SECONDS * 1000));
     const cacheKey = `${deal.id}:${windowIndex}`;
     if (state.lastFetchedHmacKey === cacheKey && state.rotatingPass) {
@@ -1694,18 +1749,33 @@
       try {
         const idEnc = encodeURIComponent(deal.id);
         const res = await apiFetchCandidates([
+          `/api/deals/${idEnc}/release-token`,
           `/api/deals/${idEnc}/token`,
           `/api/deals/${idEnc}/hmac-token`,
-          `/api/deals/${idEnc}/release-token`,
           `/api/tokens/${idEnc}`,
         ]);
         const data = res.tokenData || res.rotatingToken || res;
         tokenHex = typeof data.token === 'string' ? data.token : '';
         numericCode = data.numericCode || data.code || '';
         qrPayload = data.qrPayload || '';
-      } catch {
+      } catch (err) {
+        if (
+          err &&
+          (err.status === 409 ||
+            (err.payload && err.payload.error === 'TOKEN_ALREADY_BURNED'))
+        ) {
+          markDealPassBurned(deal.id, err.payload && err.payload.burnedAt);
+          renderAll();
+          return;
+        }
         // Si el servidor no expone endpoint separado, cae a derivación WebCrypto determinística por ventana de 30s
       }
+    }
+
+    const latestDeal = getActiveDeal();
+    if (!latestDeal || latestDeal.id !== deal.id || latestDeal.passBurned === true) {
+      stopHmacRotation();
+      return;
     }
 
     if (!tokenHex) {
@@ -1724,6 +1794,12 @@
       });
     }
 
+    const afterDeriveDeal = getActiveDeal();
+    if (!afterDeriveDeal || afterDeriveDeal.id !== deal.id || afterDeriveDeal.passBurned === true) {
+      stopHmacRotation();
+      return;
+    }
+
     state.rotatingPass = {
       dealId: deal.id,
       token: tokenHex,
@@ -1737,41 +1813,71 @@
 
   async function handleVerifyAndBurnHmacToken() {
     const deal = getActiveDeal();
-    if (!deal || !state.rotatingPass) return;
+    if (!deal || deal.passBurned === true || state.isBurningPass || !state.rotatingPass) return;
+
+    state.isBurningPass = true;
+    dom.btnVerifyBurnToken.disabled = true;
+    dom.btnVerifyBurnToken.textContent = 'Sellando pase…';
 
     const idEnc = encodeURIComponent(deal.id);
     const body = {
       dealId: deal.id,
       token: state.rotatingPass.token,
+      consume: true,
     };
 
     try {
+      if (state.offlineDemoMode) {
+        markDealPassBurned(deal.id, new Date().toISOString());
+        renderAll();
+        showToast('Pase HMAC quemado y sellado localmente', 'verified');
+        return;
+      }
+
       const res = await apiFetchCandidates([
+        { url: `/api/deals/${idEnc}/confirm-handshake`, method: 'POST', body },
+        { url: `/api/deals/${idEnc}/verify-hmac`, method: 'POST', body },
         { url: `/api/deals/${idEnc}/verify-token`, method: 'POST', body },
         { url: `/api/deals/${idEnc}/token/verify`, method: 'POST', body },
         { url: '/api/tokens/verify', method: 'POST', body },
       ]);
       const verdict = res.verification || res.result || res;
-      if (verdict.valid) {
+      if (verdict.valid || res.passBurned === true) {
+        markDealPassBurned(deal.id, res.burnedAt || (res.deal && res.deal.burnedAt));
+        await ingestServerPayload(res);
+        renderAll();
         showToast(
-          `Pase HMAC válido (ventana ${verdict.matchedWindow || 'T'}) · Token quemado anti-replay`,
+          `Pase HMAC válido (ventana ${verdict.matchedWindow || 'T'}) · Pase quemado y sellado`,
           'verified',
         );
       } else {
-        showToast(
-          `Token rechazado: ${verdict.reason || 'TOKEN_ALREADY_USED'}`,
-          'alert',
-        );
+        const reason = verdict.reason || 'TOKEN_INVALID';
+        if (reason === 'TOKEN_ALREADY_BURNED' || reason === 'TOKEN_ALREADY_USED') {
+          markDealPassBurned(deal.id, res.burnedAt);
+          renderAll();
+        } else {
+          dom.btnVerifyBurnToken.disabled = false;
+          dom.btnVerifyBurnToken.textContent = 'Quemar / Validar Pase';
+        }
+        showToast(`Token rechazado: ${reason}`, 'alert');
       }
     } catch (err) {
       const reason = err && err.payload && (err.payload.reason || err.payload.error);
-      if (reason === 'TOKEN_ALREADY_USED') {
-        showToast('Anti-Replay activo: TOKEN_ALREADY_USED (pase ya consumido en esta ventana)', 'alert');
+      if (reason === 'TOKEN_ALREADY_BURNED' || reason === 'TOKEN_ALREADY_USED') {
+        markDealPassBurned(deal.id, err.payload && err.payload.burnedAt);
+        renderAll();
+        showToast('El pase de liberación ya fue quemado y sellado', 'alert');
       } else if (reason) {
+        dom.btnVerifyBurnToken.disabled = false;
+        dom.btnVerifyBurnToken.textContent = 'Quemar / Validar Pase';
         showToast(`Pase HMAC rechazado: ${reason}`, 'alert');
       } else {
-        showToast(err.message || 'Verificación de pase ejecutada localmente', 'alert');
+        dom.btnVerifyBurnToken.disabled = false;
+        dom.btnVerifyBurnToken.textContent = 'Quemar / Validar Pase';
+        showToast(err.message || 'Error al validar y quemar el pase', 'alert');
       }
+    } finally {
+      state.isBurningPass = false;
     }
   }
 
@@ -2144,11 +2250,30 @@
           deal.aiAudit.reasoning || deal.aiAudit.certificateText || 'Evidencia validada por Gemini Vision.';
       }
 
-      refreshRotatingReleasePass(deal);
-      renderReleasePassCredentials(false);
-      updateHmacRingProgress();
+      if (deal.passBurned === true) {
+        stopHmacRotation();
+        renderBurnedPassSeal(deal);
+      } else {
+        if (dom.releasePassStatePill) dom.releasePassStatePill.textContent = 'LIBERADO';
+        if (dom.releaseQrCanvas) dom.releaseQrCanvas.hidden = false;
+        if (dom.releaseBurnedSeal) dom.releaseBurnedSeal.hidden = true;
+        if (dom.hmacCountdownLabel) dom.hmacCountdownLabel.textContent = 'Rotación HMAC';
+        if (dom.btnCopyHmac) dom.btnCopyHmac.disabled = false;
+        if (dom.btnVerifyBurnToken) {
+          dom.btnVerifyBurnToken.disabled = state.isBurningPass;
+          dom.btnVerifyBurnToken.textContent = state.isBurningPass
+            ? 'Sellando pase…'
+            : 'Quemar / Validar Pase';
+        }
+        refreshRotatingReleasePass(deal);
+        renderReleasePassCredentials(false);
+        startHmacRotation();
+        updateHmacRingProgress();
+      }
       return;
     }
+
+    stopHmacRotation();
 
     // Estados FUNDS_LOCKED, EVIDENCE_SUBMITTED o REJECTED
     const isRejectedTerminal = deal.state === 'REJECTED';
@@ -2218,6 +2343,34 @@
   }
 
   let lastReleaseQrPayload = '';
+
+  function renderBurnedPassSeal(deal) {
+    if (dom.releasePassStatePill) dom.releasePassStatePill.textContent = 'SELLADO';
+    if (dom.releaseQrCanvas) dom.releaseQrCanvas.hidden = true;
+    if (dom.releaseBurnedSeal) dom.releaseBurnedSeal.hidden = false;
+    if (dom.releaseBurnedFolio) {
+      dom.releaseBurnedFolio.textContent = `FOLIO · PACTUM-${deal.id.toUpperCase()}`;
+    }
+    if (dom.releaseBurnedTimestamp) {
+      dom.releaseBurnedTimestamp.textContent = deal.burnedAt || deal.updatedAt || '—';
+    }
+    if (dom.hmacRingProgress) {
+      dom.hmacRingProgress.style.strokeDashoffset = '0';
+      dom.hmacRingProgress.classList.remove('is-rotating-soon');
+    }
+    if (dom.hmacCountdownLabel) dom.hmacCountdownLabel.textContent = 'Estado pase';
+    if (dom.hmacCountdownText) dom.hmacCountdownText.textContent = 'SELLADO';
+    if (dom.releaseNumericCode) dom.releaseNumericCode.textContent = 'SELLADO';
+    if (dom.releaseHmacShort) {
+      dom.releaseHmacShort.textContent = 'QUEMADO';
+      dom.releaseHmacShort.title = 'Pase de liberación quemado y sellado';
+    }
+    if (dom.btnCopyHmac) dom.btnCopyHmac.disabled = true;
+    if (dom.btnVerifyBurnToken) {
+      dom.btnVerifyBurnToken.disabled = true;
+      dom.btnVerifyBurnToken.textContent = 'Pase Quemado y Sellado';
+    }
+  }
 
   function renderReleasePassCredentials(forceCipher) {
     if (!state.rotatingPass) return;
@@ -2463,9 +2616,28 @@
     dom.emitterTtlBar.classList.toggle('is-urgent', isUrgent);
   }
 
+  let hmacRotationInterval = null;
+
+  function stopHmacRotation() {
+    if (hmacRotationInterval !== null) {
+      window.clearInterval(hmacRotationInterval);
+      hmacRotationInterval = null;
+    }
+  }
+
+  function startHmacRotation() {
+    if (hmacRotationInterval !== null) return;
+    hmacRotationInterval = window.setInterval(() => {
+      updateHmacRingProgress();
+    }, 250);
+  }
+
   function updateHmacRingProgress() {
     const deal = getActiveDeal();
-    if (!deal || deal.state !== 'VERIFIED_RELEASED') return;
+    if (!deal || deal.state !== 'VERIFIED_RELEASED' || deal.passBurned === true) {
+      stopHmacRotation();
+      return;
+    }
 
     const nowMs = Date.now();
     const windowMs = HMAC_WINDOW_SECONDS * 1000;
@@ -2625,6 +2797,8 @@
       state.compressedEvidence = null;
       state.rotatingPass = null;
       state.lastFetchedHmacKey = '';
+      lastReleaseQrPayload = '';
+      stopHmacRotation();
       stopWebcam();
       renderAll();
       syncUrlQueryParams();
@@ -2634,6 +2808,9 @@
       state.activeDealId = '__new__';
       state.compressedEvidence = null;
       state.rotatingPass = null;
+      state.lastFetchedHmacKey = '';
+      lastReleaseQrPayload = '';
+      stopHmacRotation();
       stopWebcam();
       if (state.viewMode === 'provider' || state.viewMode === 'ledger') {
         setViewMode('split');
@@ -2862,10 +3039,9 @@
       }
     }
 
-    // Relojes de alta frecuencia ligera (250ms para anillo SVG fluido y TTL tabular-nums)
+    // Reloj TTL ligero (250ms tabular-nums); la rotación HMAC tiene su propio intervalo cancelable
     window.setInterval(() => {
       updateTtlCountdowns();
-      updateHmacRingProgress();
     }, 250);
   }
 

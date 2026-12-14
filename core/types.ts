@@ -25,7 +25,9 @@ export interface Deal {
   state: DealState;
   qrPayload?: string;
   peyChargeId?: string;
-  expiresAt?: string;           // ISO timestamp (TTL 180s desde fondeo)
+  expiresAt?: string;           // ISO timestamp (TTL 300s desde fondeo)
+  passBurned?: boolean;
+  burnedAt?: string;
   evidenceImageBase64?: string;
   aiAudit?: {
     approved: boolean;
